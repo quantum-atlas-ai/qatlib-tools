@@ -80,6 +80,8 @@ def identity(project: Path, env: dict) -> str:
         data = path.read_bytes().replace(b"\r\n", b"\n") if path.is_file() else b""
         digest.update(name.encode() + b"\0" + data)
     digest.update(str(Path(env["LAKE_CACHE_DIR"]).resolve()).encode())
+    if skip_root_cache(env):
+        digest.update(b"\0skip-root-cache")
     digest.update((workspace.git_head(project) or "uncommitted").encode())
     for package in workspace.manifest(project)["packages"]:
         path = project / ".lake/packages" / package["name"].strip("«»")
@@ -561,6 +563,11 @@ def enforce_cold_limit(project: Path, env: dict) -> int:
     return count
 
 
+def skip_root_cache(env: dict) -> bool:
+    """Use locked dependency caches without restoring root artifacts or checkpoints."""
+    return env_value(env, "QATLIB_SKIP_ROOT_CACHE", "") == "1"
+
+
 def prepare(project: Path, env: dict, *, source=None, offline=False) -> dict:
     from qatlib_env import checkpoint
     from qatlib_env.r2_cache import package_environment
@@ -592,6 +599,8 @@ def prepare(project: Path, env: dict, *, source=None, offline=False) -> dict:
             # Lock order is deterministic; the root is always restored last.
             roots = roots[1:] + roots[:1]
             for root in roots:
+                if root == project and skip_root_cache(env):
+                    continue
                 name = locked_names.get(root)
                 if name is None and not (root / "lakefile.toml").is_file():
                     continue
@@ -612,7 +621,7 @@ def prepare(project: Path, env: dict, *, source=None, offline=False) -> dict:
                         results[name] = restore_repository(project, root, env)
             result["repositories"] = results
         with phase("checkpoint-restore"):
-            result["checkpoint"] = checkpoint.restore(project, env)
+            result["checkpoint"] = None if skip_root_cache(env) else checkpoint.restore(project, env)
         with phase("cold-module-accounting"):
             result["cold_modules"] = enforce_cold_limit(project, env)
         # Offline preparation must not certify that remote caches were checked.

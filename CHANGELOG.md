@@ -1,3 +1,8 @@
+## v0.3.1 (2026-12-05)
+
+- Publish Lake's current root-package archives before inherited revisions and keep repaired mappings within the package's cache scope.
+- Allow cache recovery with locked dependencies while skipping the root-package revision and checkpoint restores.
+
 ## v0.3.0 (2026-11-25)
 
 - Add `qatlib-env install-toolchain` to install the Lean release pinned by the project through official Elan or from a local archive verified against its SHA-256 digest.

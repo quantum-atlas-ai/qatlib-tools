@@ -1,5 +1,7 @@
 """Cache selection, build requirements, and CI environment isolation."""
 
+from contextlib import nullcontext
+
 import tests._bootstrap as _bootstrap  # noqa: F401
 import hashlib
 import importlib.util
@@ -118,7 +120,7 @@ class CITests(unittest.TestCase):
             self.assertIn(f"cache_kind={kind} · result={result}", timings)
             self.assertEqual("fallback-build" in timings, bool(expected_builds))
             self.assertEqual(command.call_count, expected_builds)
-            self.assertEqual(restore.call_count, expected_builds)
+            restore.assert_not_called()
             self.assertEqual(probe.call_count, int(kind == "exact"))
             if expected_builds:
                 self.assertEqual(command.call_args.args[0], ["lake", "--fail-fast", "build", "Library", "-o", ".lake/outputs.jsonl"])
@@ -160,26 +162,48 @@ class CITests(unittest.TestCase):
         ci.restore_ltars(self.root / "absent", cache, build)
         self.assertTrue(os.path.samefile(archive, build / "ir/Module.ltar"))
 
-    def test_complete_outputs_repairs_cached_ltar_mapping_and_archive(self):
+    def test_manifest_prefers_current_package_outputs_over_inherited_manifest(self):
         source = self.root / "Root/Module.lean"
         source.parent.mkdir(parents=True)
         source.write_text("def answer := 42\n")
+        (self.root / "lakefile.toml").write_text('name = "Root"\n')
         build = self.root / ".lake/build"
         trace = build / "lib/lean/Root/Module.trace"
         trace.parent.mkdir(parents=True)
         trace.write_text(json.dumps({"depHash": "module-input"}))
+        trace.with_suffix(".olean").write_bytes(b"current olean")
+        cache = self.root / "cache"
+        current, previous = "0123456789abcdef.ltar", "123456789abcdef0.ltar"
+        artifacts = cache / "artifacts"
+        artifacts.mkdir(parents=True)
+        (artifacts / current).write_bytes(b"current archive")
+        (artifacts / previous).write_bytes(b"previous archive")
+        for scope, descriptor in [("Root", current), ("Dependency", previous)]:
+            record = cache / "outputs" / scope / "module-input.json"
+            record.parent.mkdir(parents=True)
+            record.write_text(json.dumps({"data": {"l": descriptor, "m": True}}))
+
+        candidate = self.root / "candidate.jsonl"
+        candidate.write_text(f'"2026-03-17"\n["module-input","{previous}"]\n')
+        output = self.root / ".lake/outputs.jsonl"
+        for inherited in (False, True):
+            output.write_text(candidate.read_text() if inherited else '"2026-03-17"\n')
+            count = ci.complete_outputs_manifest(self.root, output, cache, candidate, inherited_output=inherited)
+            self.assertEqual(count, 1)
+            self.assertEqual(output.read_text().splitlines()[1], f'["module-input","{current}"]')
+
+        # A local archive whose hash differs from the restored mapping must be
+        # written under its own address.
         archive = build / "ir/Root/Module.ltar"
         archive.parent.mkdir(parents=True)
-        archive.write_bytes(b"archive")
-        cache = self.root / "cache"
-        cached = cache / "outputs/scope/module-input.json"
-        cached.parent.mkdir(parents=True)
-        cached.write_text(json.dumps({"data": {"ltar": "0123456789abcdef.ltar", "m": True}}))
-        output = self.root / ".lake/outputs.jsonl"
-        output.write_text('"2026-03-17"\n')
-        self.assertEqual(ci.complete_outputs_manifest(self.root, output, cache), 1)
-        self.assertEqual(output.read_text().splitlines()[1], '["module-input","0123456789abcdef.ltar"]')
-        self.assertTrue(os.path.samefile(archive, cache / "artifacts/0123456789abcdef.ltar"))
+        archive.write_bytes(b"rebuilt archive")
+        rebuilt = "23456789abcdef01"
+        archive.with_suffix(".ltar.hash").write_text(rebuilt)
+        output.write_text(candidate.read_text())
+        self.assertEqual(ci.complete_outputs_manifest(self.root, output, cache, candidate, inherited_output=True), 1)
+        self.assertEqual(output.read_text().splitlines()[1], f'["module-input","{rebuilt}.ltar"]')
+        self.assertTrue(os.path.samefile(archive, artifacts / (rebuilt + ".ltar")))
+        self.assertEqual((artifacts / previous).read_bytes(), b"previous archive")
 
     def test_orphan_trace_without_build_artifacts_is_ignored(self):
         source = self.root / "Root/Orphan.lean"
@@ -192,6 +216,29 @@ class CITests(unittest.TestCase):
         output.write_text('"2026-03-17"\n')
         self.assertEqual(ci.complete_outputs_manifest(self.root, output, self.root / "cache"), 0)
         self.assertEqual(output.read_text(), '"2026-03-17"\n')
+
+    def test_root_cache_recovery_keeps_locked_dependency_restoration(self):
+        from qatlib_env import checkpoint, prepare
+
+        project = self.root
+        dependency = project / ".lake/packages/Dependency"
+        dependency.mkdir(parents=True)
+        for root, package in ((project, "Root"), (dependency, "Dependency")):
+            (root / "lakefile.toml").write_text(f'name = "{package}"\n')
+        (project / "lake-manifest.json").write_text('{"packages":[{"name":"Dependency"}]}')
+        env = {"LAKE_CACHE_DIR": str(project / "cache"), "QATLIB_SKIP_ROOT_CACHE": "1"}
+        with patch.object(prepare.workspace, "git_head", return_value="frozen"), \
+             patch.object(prepare.workspace, "cache_lock", return_value=nullcontext()), \
+             patch.object(prepare.workspace, "resolve_dependencies"), \
+             patch.object(prepare, "restore_repository", return_value="revision") as restore, \
+             patch.object(prepare, "enforce_cold_limit", return_value=1), \
+             patch.object(checkpoint, "restore") as checkpoint_restore:
+            outcome = prepare.prepare(project, env)
+            ordinary = prepare.identity(project, {"LAKE_CACHE_DIR": env["LAKE_CACHE_DIR"]})
+        restore.assert_called_once_with(project, dependency, unittest.mock.ANY)
+        checkpoint_restore.assert_not_called()
+        self.assertEqual(outcome["repositories"], {"Dependency": "revision"})
+        self.assertNotEqual(outcome["identity"], ordinary)
 
     def test_delta_uses_all_current_entries_but_removes_prior_rows(self):
         output, candidate = self.root / "output", self.root / "candidate"
