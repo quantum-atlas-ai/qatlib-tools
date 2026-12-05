@@ -409,7 +409,7 @@ def manifest_is_usable(path):
 def _ltar_descr(value):
     """Extract a plain ``<hash>.ltar`` descriptor from Lake cache JSON."""
     if isinstance(value, dict):
-        value = value.get("ltar")
+        value = value.get("l", value.get("ltar"))
     if isinstance(value, str) and value.endswith(".ltar") and Path(value).name == value:
         return value
     return None
@@ -425,27 +425,18 @@ def _manifest_map(path):
     return result
 
 
-def _cache_output_map(cache):
-    """Read local ``outputs/<scope>/<depHash>.json`` entries.
-
-    Lake 4.35.0 has emitted both ``data: "hash.ltar"`` and
-    ``data: {"ltar": "hash.ltar", ...}`` forms over its supported cache
-    formats, so accept both here.
-    """
+def _cache_output_map(cache, package):
+    """Read Lake's local output records for this package's cache scope."""
     result = {}
-    outputs = cache / "outputs"
-    if not outputs.is_dir():
-        return result
-    for path in outputs.rglob("*.json"):
+    for path in (cache / "outputs" / package).glob("*.json"):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if not isinstance(payload, dict):
-            continue
-        descr = _ltar_descr(payload.get("data"))
-        if descr:
-            result[path.stem] = descr
+        if isinstance(payload, dict):
+            descr = _ltar_descr(payload.get("data"))
+            if descr:
+                result[path.stem] = descr
     return result
 
 
@@ -526,17 +517,11 @@ def _optional_build(command, project, env):
         pass
 
 
-def _ensure_cached_ltar(project, build, cache, trace, source, descr, env):
-    """Ensure the descriptor named by a mapping has a real cache artifact."""
-    artifact = cache / "artifacts" / descr
-    if artifact.is_file():
-        return
+def _store_root_archive(project, build, cache, trace, source, env):
+    """Store an archive under its own descriptor, never an inherited name."""
     lean = build / "lib/lean"
     archive = build / "ir" / trace.relative_to(lean).with_suffix(".ltar")
     if not archive.is_file():
-        # A historical cache can contain only scattered outputs.  Rebuilding
-        # this root module with cache downloads disabled makes Lake run
-        # ``packLtar`` and leaves the archive in the normal IR location.
         module = source.relative_to(project).as_posix()
         local_env = {**os.environ, **(env or {}), "LAKE_ARTIFACT_CACHE": "true"}
         _optional_build(["lake", "--no-cache", "build", module + ":ltar"], project, local_env)
@@ -545,16 +530,19 @@ def _ensure_cached_ltar(project, build, cache, trace, source, descr, env):
             _optional_build(["lake", "--no-cache", "build", "+" + module_name + ":ltar"], project, local_env)
     if not archive.is_file():
         _pack_ltar_direct(project, build, trace, env)
-    if not archive.is_file():
-        raise ValueError(f"missing .ltar for root module {source}: {descr}")
-    cache_artifacts = cache / "artifacts"
-    cache_artifacts.mkdir(parents=True, exist_ok=True)
-    try:
-        os.link(archive, artifact)
-    except FileExistsError:
-        pass
-    except OSError:
-        shutil.copy2(archive, artifact)
+    descr = _archive_hash(archive, project, env) if archive.is_file() else None
+    if not descr:
+        raise ValueError(f"no .ltar descriptor for root module {source}")
+    artifact = cache / "artifacts" / descr
+    if not artifact.is_file():
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(archive, artifact)
+        except FileExistsError:
+            pass
+        except OSError:
+            shutil.copy2(archive, artifact)
+    return descr
 
 
 def _pack_ltar_direct(project, build, trace, env=None):
@@ -579,12 +567,12 @@ def _pack_ltar_direct(project, build, trace, env=None):
     _optional_build(args, project, dict(os.environ if env is None else env))
 
 
-def complete_outputs_manifest(project, output, cache, candidate=None, env=None):
+def complete_outputs_manifest(project, output, cache, candidate=None, env=None, *, inherited_output=False):
     """Repair Lake 4.35.0's header-only ``-o`` output for platform-independent packages.
 
-    The manifest is reconstructed from root-package traces, the remote candidate,
-    and local cache output records.  Every final mapping is checked against a
-    real artifact in ``$LAKE_CACHE_DIR/artifacts`` before it is written.
+    Current Lake output and package-local records take precedence over a
+    previously published manifest. Loose archives are registered under their
+    own content address.
     """
     header, rows = _manifest_rows(output)
     if not header:
@@ -595,35 +583,26 @@ def complete_outputs_manifest(project, output, cache, candidate=None, env=None):
         if descr:
             mapping[row[0]] = descr
     candidate_map = _manifest_map(candidate) if candidate and candidate.is_file() else {}
-    local_map = _cache_output_map(cache)
     traces = _root_traces(project, build := project / ".lake/build")
     if not traces:
         # Unit-test/fake build directories and targets that produce no Lean
         # modules have nothing to repair; preserve Lake's original bytes.
         return len(mapping)
+    local_map = _cache_output_map(cache, workspace.package_name(project))
     for trace, source, dep_hash in traces:
-        descr = mapping.get(dep_hash) or candidate_map.get(dep_hash) or local_map.get(dep_hash)
+        fresh = None if inherited_output else mapping.get(dep_hash)
+        local = local_map.get(dep_hash)
+        previous = candidate_map.get(dep_hash)
         archive = build / "ir" / trace.relative_to(build / "lib/lean").with_suffix(".ltar")
-        if not descr and not archive.is_file():
-            # A stale local cache may have only scattered outputs.  Materialize
-            # this module once with cache downloads disabled so Lake runs
-            # ``packLtar`` before we try to infer its descriptor.
-            module = source.relative_to(project).as_posix()
-            local_env = {**os.environ, **(env or {}), "LAKE_ARTIFACT_CACHE": "true"}
-            _optional_build(["lake", "--no-cache", "build", module + ":ltar"], project, local_env)
-            if not archive.is_file():
-                module_name = ".".join(trace.relative_to(build / "lib/lean").with_suffix("").parts)
-                _optional_build(["lake", "--no-cache", "build", "+" + module_name + ":ltar"], project, local_env)
-            if not archive.is_file():
-                _pack_ltar_direct(project, build, trace, env)
-            if archive.is_file():
-                descr = _ltar_descr(_archive_hash(archive, project, env))
-        if not descr and archive.is_file():
-            descr = _ltar_descr(_archive_hash(archive, project, env))
-        if not descr:
-            raise ValueError(f"no .ltar descriptor for root module {source} ({dep_hash})")
+        if fresh and (cache / "artifacts" / fresh).is_file():
+            descr = fresh
+        elif archive.is_file():
+            descr = _store_root_archive(project, build, cache, trace, source, env)
+        else:
+            descr = next((item for item in (local, previous) if item and (cache / "artifacts" / item).is_file()), None)
+            if not descr:
+                descr = _store_root_archive(project, build, cache, trace, source, env)
         mapping[dep_hash] = descr
-        _ensure_cached_ltar(project, build, cache, trace, source, descr, env)
     if traces and len(mapping) < len(traces):
         raise ValueError(
             f"incomplete root-package output manifest: {len(mapping)} mappings for {len(traces)} traces"
@@ -693,15 +672,14 @@ def compile_targets(project, env, targets, kind, candidate):
     if returncode == 0:
         shutil.copyfile(candidate, output)
     else:
-        with phase("ltar-restore", summary=summary):
-            restore_ltars(candidate, Path(env["LAKE_CACHE_DIR"]), project / ".lake/build")
         with phase("fallback-build", summary=summary, reason="no-build-rejected" if kind == "exact" else kind):
             workspace.run(["lake", "--fail-fast", "build", *targets, "-o", ".lake/outputs.jsonl"],
                           cwd=project, env=env)
     with phase("output-manifest", summary=summary):
         if not output.is_file() or not output.stat().st_size:
             raise ValueError("build produced no output manifest")
-        complete_outputs_manifest(project, output, Path(env["LAKE_CACHE_DIR"]), candidate, env)
+        complete_outputs_manifest(project, output, Path(env["LAKE_CACHE_DIR"]), candidate, env,
+                                  inherited_output=returncode == 0)
         if _root_traces(project, project / ".lake/build") and not manifest_is_usable(output):
             raise ValueError("build produced an unusable output manifest")
     return output
@@ -735,7 +713,7 @@ def build(project, env):
     if source_gate:
         run(source_gate)
     library, targets, repo_slug = profile(package, env, project)
-    from qatlib_env.prepare import phase, prepare
+    from qatlib_env.prepare import phase, prepare, skip_root_cache
     summary = env.get("GITHUB_STEP_SUMMARY")
     with phase("prepare", summary=summary):
         prepare(project, env)
@@ -748,7 +726,7 @@ def build(project, env):
         cached = project / ".lake/qatlas-root-cache.jsonl"
         state = project / ".lake/qatlas-root-cache-kind.json"
         kind = "none"
-        if cached.is_file() and state.is_file():
+        if not skip_root_cache(env) and cached.is_file() and state.is_file():
             from qatlib_env.prepare import identity
             details = json.loads(state.read_text())
             if details.get("identity") == identity(project, env) and manifest_is_usable(cached):
