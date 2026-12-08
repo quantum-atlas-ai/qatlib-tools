@@ -873,6 +873,33 @@ def check(project, env, modules=()):
         _check(project, env, modules)
 
 
+def run_verification(project, env, modules=(), *, executor=None):
+    """Run the project's declared verification contract after a build.
+
+    ``lake test`` runs only when the project declares a test driver (legacy
+    default) or explicitly enables ``[validation].test``. Declared audits are
+    mandatory: a project without either must not present a build as audited.
+    Returns ``(test_ran, audit_ran)``.
+    """
+    from qatlib_env.validation import load_verification
+    verification = load_verification(project)
+    executor = executor if executor is not None else (lambda command: run(command, cwd=project, env=env))
+    test_ran = audit_ran = False
+    if verification.runs_test:
+        if modules:
+            executor(["lake", "exe", "test", *modules])
+        else:
+            executor(["lake", "test"])
+        test_ran = True
+    for command in verification.audit_commands(modules):
+        executor(command)
+        audit_ran = True
+    if not test_ran and not audit_ran:
+        print("VERIFY_WARNING: project declares no test driver and no audit; "
+              "build success is not a kernel audit", file=sys.stderr)
+    return test_ran, audit_ran
+
+
 def _check(project, env, modules):
     """Keep the full-gate scope through every constituent child operation."""
     from qatlib_env.ci import source_imports
@@ -880,14 +907,13 @@ def _check(project, env, modules):
     run(["lake", "lint"], cwd=project, env=env)
     if modules:
         run(["lake", "build", *modules], cwd=project, env=env)
-        run(["lake", "exe", "test", *modules], cwd=project, env=env)
     else:
         config = tomllib.loads((project / "lakefile.toml").read_text(encoding="utf-8"))
         targets = [lib["name"] for lib in config.get("lean_lib", [])]
         if not targets:
             raise ValueError("lakefile.toml must declare root and test libraries")
         run(["lake", "build", *targets], cwd=project, env=env)
-        run(["lake", "test"], cwd=project, env=env)
+    run_verification(project, env, modules, executor=lambda command: run(command, cwd=project, env=env))
 
 
 def atomic_json(path, data):

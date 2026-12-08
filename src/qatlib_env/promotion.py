@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 from . import workspace
@@ -77,22 +78,51 @@ def execute(project: Path, args, *, resource_cli: dict | None = None) -> dict:
     if args.action == "bump-lock":
         # Check that this is a direct locked dependency before allowing mutation.
         locked_revision(project, args.package)
-        workspace.run(["lake", "update", args.package], cwd=project,
-                      env=workspace.environment(project, cli=resource_cli))
+        path = project / "lake-manifest.json"
+        before = path.read_bytes()
+        expected = getattr(args, "expected_rev", None)
+        if expected is not None and not re.fullmatch(r"[0-9a-f]{40}", expected):
+            raise ValueError("expected revision must be a full 40-character lowercase Git SHA")
+        def other_packages(raw):
+            data = json.loads(raw)
+            return {entry["name"]: entry for entry in data["packages"] if entry["name"] != args.package}
+        try:
+            env = workspace.environment(project, cli=resource_cli)
+            env.pop("LAKE_PKG_URL_MAP", None)
+            workspace.run(["lake", "update", args.package], cwd=project, env=env)
+            revision = locked_revision(project, args.package)
+            if expected is not None and revision != expected:
+                raise ValueError(f"dependency update resolved {revision}, expected {expected}")
+            if other_packages(path.read_bytes()) != other_packages(before):
+                raise ValueError("dependency update changed non-target lock entries")
+            # Verify actual package checkout as part of the transactional lock update.
+            source = dependency(project, args.package, args.source)
+            base, public_root = single_root(source, args.root)
+            from qatlib_search.promotion import verify_source_revision
+            verify_source_revision(source, revision, (base / public_root).relative_to(source).as_posix())
+        except BaseException:
+            if not path.is_file() or path.read_bytes() != before:
+                path.write_bytes(before)
+            raise
     source = dependency(project, args.package, args.source)
     base, public_root = single_root(source, args.root)
     # Exact source identity is validated at the checkout root, even with srcDir.
     relative_root = (base / public_root).relative_to(source).as_posix()
     from qatlib_search.promotion import verify_source_revision
     revision = locked_revision(project, args.package)
+    if getattr(args, "expected_rev", None) is not None and revision != args.expected_rev:
+        raise ValueError(f"dependency lock {revision} differs from expected {args.expected_rev}")
     verify_source_revision(source, revision, relative_root)
     result = {"action": args.action, "package": args.package, "revision": revision,
               "source": str(source), "root": public_root}
     if args.action == "check-retired":
         local_base, local_root = single_root(project, args.source_root)
+        from .smoke import migration_map
+        mapping = getattr(args,"migration_map",None)
+        renames = migration_map(project / mapping) if mapping is not None else []
         errors, stats = check_duplicates(project, source,
             source_root=(local_base / local_root).relative_to(project).as_posix(),
-            public_root=relative_root)
+            public_root=relative_root,renames=tuple(renames))
         result.update(errors=errors, stats=stats)
     return result
 
@@ -106,6 +136,9 @@ def add_parser(commands):
         command.add_argument("--source", type=Path, help="explicit dependency checkout")
         command.add_argument("--root", "--public-root", dest="root", help="dependency library root")
         command.add_argument("--source-root", help="consumer library root (check-retired)")
+        command.add_argument("--expected-rev", help="exact expected dependency Git SHA")
+        if action=="check-retired":
+            command.add_argument("--migration-map",type=Path,help="explicit old/new module or declaration rename map")
     smoke = actions.add_parser("smoke", help="run small module-mode consumers without building dependencies")
     smoke.add_argument("--probe", type=Path, action="append", required=True)
     smoke.add_argument("--migration-map", type=Path, help="TOML [[rename]] old/new/reason records")

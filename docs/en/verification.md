@@ -133,3 +133,17 @@ lake check --paranoid
 `lake env leanchecker --fresh ExampleLib` invokes the official checker binary bundled with Lean 4.35 to replay the module and its full import graph from an empty environment (`lake exe leanchecker` applies only when a workspace explicitly defines a Lake executable target by that name). Because kernel replay treats declared `axiom`s as valid environment assumptions, always run it alongside—never in place of—the allowlist axiom audit above. [Lean 4.35 checker source](https://github.com/leanprover/lean4/blob/v4.35.0/src/LeanChecker.lean)
 
 On Linux hosts with Bubblewrap support, `lake check --paranoid` builds the default targets, exports kernel-level declarations, and replays them through both the official kernel and bundled checkers. For high-assurance releases, feed the same NDJSON export into [`lean4lean`](https://arxiv.org/abs/2403.14064) (a Lean reimplementation of the kernel) as well as independent external checkers such as [`nanoda`](https://github.com/ammkrn/nanoda_lib) and [`con-leche`](https://github.com/leanprover/con-leche), archiving the export digest, checker versions, and individual verdicts together. When invoking `lake check --from-export FILE --paranoid` on a standalone export file, remember that the verdict applies strictly to that export; linking it back to a source commit requires preserving provenance for the build and export step as well. [Lean 4.35 release notes](https://lean-lang.org/doc/reference/4.35.0/releases/v4.35.0/)
+
+## Project-owned verification contract (single library)
+
+Commit a project-owned `qatlib-env.toml`, for example:
+
+```toml
+[validation]
+audit = ["lake", "exe", "audit", "{modules}"]
+
+[ci]
+lint = [["python", "-B", "-m", "my_project.check_metadata"]]
+```
+
+Commands are argv, not shell text. `{modules}` expands to the selected modules. Without a Lake `testDriver`, no implicit `lake test` is run; a declared audit must succeed. An existing test driver still runs unless deliberately replaced by an independent audit with `test=false`. A project declaring neither gets a build check, not a kernel-audit claim, and cannot publish trusted cache mappings. The project supplies `[ci].lint` checks. A legacy metadata adapter must be explicitly configured; Paper schemas and coverage ratings do not belong in this package. Machine or runner configuration cannot override the project contract.

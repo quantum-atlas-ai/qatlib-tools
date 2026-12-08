@@ -274,6 +274,55 @@ def metadata_checks(run, public, module):
         run([sys.executable, "-B", "-m", module + "." + check, "--repo", ".", option, *flags])
 
 
+def configured_lint_hooks(project):
+    """Return project-configured ``[[ci.lint]]`` commands, or ``None``."""
+    from .config import load_config
+    configured = load_config(project).metadata.get("ci_lint")
+    return [list(hook) for hook in configured] if configured is not None else None
+
+
+def lint_hooks(project):
+    """Resolve lint hooks: explicit config, legacy adapter, or none.
+
+    Generic Tools owns no metadata schema.  Projects declare their static
+    checks as ``[[ci.lint]]`` command arrays; the historical Dev v2 adapter
+    discovery remains available for explicitly named legacy projects through
+    ``ci.legacy_metadata_adapter`` and is never inferred for new projects.
+    """
+    return configured_lint_hooks(project) or []
+
+
+def legacy_metadata_adapter(project):
+    """Return the explicitly configured legacy Dev v2 adapter, if any."""
+    from .config import load_config
+    adapter = load_config(project).metadata.get("ci_legacy_metadata_adapter")
+    if adapter is None:
+        return None
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", adapter):
+        raise ValueError("ci.legacy_metadata_adapter must be a Python package name")
+    if not (project / "python" / adapter / "check_meta_v2.py").is_file():
+        raise ValueError(f"ci.legacy_metadata_adapter: python/{adapter} is not a metadata adapter")
+    return adapter
+
+
+def run_legacy_metadata_checks(project, env, run, module):
+    """Run the historical Dev v2 adapter checks for one explicitly named module."""
+    package = project / "python" / module
+    if (package / "ci_static.py").is_file():
+        run([sys.executable, "-B", "-m", module + ".ci_static"])
+    if (package / "check_dev_imports.py").is_file():
+        run([sys.executable, "-B", "-m", module + ".check_dev_imports"])
+    public = public_repo(project, env)
+    if public and (package / "check_promoted_duplicates.py").is_file():
+        run([sys.executable, "-B", "-m", module + ".check_promoted_duplicates", "--repo", ".",
+             "--public-repo", str(public)])
+    if (package / "check_references.py").is_file():
+        bib = bibliography(project, env)
+        run([sys.executable, "-B", "-m", module + ".check_references", *(["--bib", str(bib)] if bib else [])])
+    if all((package / (check + ".py")).is_file() for check in ("check_meta_v2", "gen_v2_docs")):
+        metadata_checks(run, public, module)
+
+
 def mirror_main(project, env):
     key = env.get("GITEA_MIRROR_SSH_KEY", "").strip()
     if not key or ci_value(env, "EVENT_NAME") != "push" or ci_value(env, "REF") != "refs/heads/main":
@@ -324,26 +373,15 @@ def lint(project, env):
     if source_gate:
         run(source_gate)
     run(["git", "diff", "--check"])
-    adapters = sorted(path.parent for path in (project / "python").glob("*/check_meta_v2.py"))
-    if len(adapters) > 1:
-        raise ValueError("multiple metadata adapters; select checks in the project CI entry point")
-    metadata = adapters[0].name if adapters else None
-    if metadata and (adapters[0] / "ci_static.py").is_file():
-        run([sys.executable, "-B", "-m", metadata + ".ci_static"])
     if (project / "python/tests").is_dir():
         run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "python/tests", "-p", "test_*.py"])
     if shutil.which("lake", path=env.get("PATH")):
         run(["lake", "lint"])
-    if metadata:
-        if (adapters[0] / "check_dev_imports.py").is_file():
-            run([sys.executable, "-B", "-m", metadata + ".check_dev_imports"])
-        public = public_repo(project, env)
-        if public:
-            run([sys.executable, "-B", "-m", metadata + ".check_promoted_duplicates", "--repo", ".",
-                 "--public-repo", str(public)])
-        bib = bibliography(project, env)
-        run([sys.executable, "-B", "-m", metadata + ".check_references", *(["--bib", str(bib)] if bib else [])])
-        metadata_checks(run, public, metadata)
+    for command in lint_hooks(project):
+        run(command)
+    module = legacy_metadata_adapter(project)
+    if module:
+        run_legacy_metadata_checks(project, env, run, module)
     mirror_main(project, env)
 
 
@@ -700,6 +738,16 @@ def may_publish(env, package=None):
             ci_value(env, "EVENT_NAME") in {"push", "workflow_dispatch"} and bool(key))
 
 
+def publish_and_verify_mapping(project, auth, manifest, url, readback):
+    """Put one manifest and require an immediate byte-exact readback."""
+    workspace.run(["curl", "-fsS", "-X", "PUT", "-T", str(manifest), "-H",
+                   "Content-Type: application/vnd.reservoir.outputs+json-lines", url],
+                  cwd=project, env=auth)
+    workspace.run(["curl", "-fsS", "--output", str(readback), url], cwd=project, env=auth)
+    if not readback.is_file() or manifest.read_bytes() != readback.read_bytes():
+        raise ValueError(f"cache manifest readback differs: {url}")
+
+
 def build(project, env):
     from qatlib_env.r2_cache import package_environment, native_key_environment
     package = workspace.package_name(project)
@@ -712,6 +760,8 @@ def build(project, env):
     source_gate = source_import_gate(project)
     if source_gate:
         run(source_gate)
+    from qatlib_env.validation import load_verification
+    verification = load_verification(project)
     library, targets, repo_slug = profile(package, env, project)
     from qatlib_env.prepare import phase, prepare, skip_root_cache
     summary = env.get("GITHUB_STEP_SUMMARY")
@@ -736,11 +786,22 @@ def build(project, env):
         output = compile_targets(project, env, targets, kind, candidate)
         with phase("lake-lint", summary=summary):
             run(["lake", "lint"])
-        with phase("lake-test", summary=summary):
-            run(["lake", "test"])
+        test_ran = audit_ran = False
+        if verification.runs_test:
+            with phase("lake-test", summary=summary):
+                run(["lake", "test"])
+            test_ran = True
+        for command in verification.audit_commands():
+            with phase("project-audit", summary=summary, command=shlex.join(command)):
+                run(command)
+            audit_ran = True
+        if not test_ran and not audit_ran:
+            print("VERIFY_WARNING: project declares no test driver and no audit; "
+                  "a cache built here is not kernel audited", file=sys.stderr)
         if env.get("CI_BASE_SHA") and ci_value(env, "EVENT_NAME") == "pull_request":
             run([sys.executable, "-B", "-m", "qatlib_env.check_scoped_env_lint", "--base", env["CI_BASE_SHA"]])
-        if may_publish(env, package):
+        if may_publish(env, package) and (test_ran or audit_ran):
+            publish_audit = {"test": test_ran, "audit": audit_ran}
             service = cache_service(cache_settings(project), upload=True)
             canonical_base = service["revisionEndpoint"].rstrip("/") + "/" + repo_slug + "/tc/" + tc_dir
             selected_key = write_key(package, env)
@@ -758,10 +819,13 @@ def build(project, env):
                      "--rev=delta-" + sha + "-" + (ci_value(env, "RUN_ID") or uuid.uuid4().hex)],
                      cwd=project, env=publish_env)
             with authenticated(env, selected_key) as auth:
-                for relative in ["inputs/" + tree + ".jsonl", sha + ".jsonl"]:
-                    workspace.run(["curl", "-fsS", "-X", "PUT", "-T", str(output), "-H",
-                                   "Content-Type: application/vnd.reservoir.outputs+json-lines",
-                                   canonical_base + "/" + relative], cwd=project, env=auth)
+                for i, relative in enumerate(["inputs/" + tree + ".jsonl", sha + ".jsonl"]):
+                    publish_and_verify_mapping(project, auth, output,
+                                               canonical_base + "/" + relative,
+                                               Path(directory) / f"readback-{i}.jsonl")
+            print("CACHE_AUDIT " + json.dumps({**publish_audit, "readback": True}), flush=True)
+        elif may_publish(env, package):
+            raise ValueError("refusing cache publication: no test driver and no declared audit")
 
 
 def main(argv=None):

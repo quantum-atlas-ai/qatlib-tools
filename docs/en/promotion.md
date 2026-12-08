@@ -85,3 +85,7 @@ qatlib-env conflicts --package MyLib
 | Project static checks, build, and consumer probes | Verifies directory layout, references, metadata, and interface usability per each repository's standards; can be integrated into project workflows via `qatlib-env ci lint` and `qatlib-env ci build` |
 
 Only by switching the dependency lock, interface call sites, retired local copies, and bibliography changes together in a single validated PR can the downstream main branch continuously provide complete, usable interfaces. All commands above are independent preparation and verification steps; fix any failures before merging.
+
+## Exact cutover and renamed retirement
+
+Use `qatlib-env promotion bump-lock --package Qatlib --expected-rev <actual-40-char-SHA>` to verify the target and reject unrelated lock drift; a failure restores the manifest. Use `promotion check-retired --migration-map <toml>` to verify an old mapped declaration is gone and its new target exists. Same-path modules with different contents are conflicts too.

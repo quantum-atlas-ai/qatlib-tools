@@ -92,6 +92,10 @@ class WorkspaceCommandsTests(unittest.TestCase):
         self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
 
     def test_check_module_and_full_library_targets(self):
+        # A legacy test is enabled only by an actual Lake testDriver, not by
+        # a verification directory or the name of a test library.
+        lakefile = self.project / 'lakefile.toml'
+        lakefile.write_text('testDriver="test"\n' + lakefile.read_text())
         with patch.object(ws, 'run') as run:
             ws.check(self.project, self.env, ['Consumer.Topic'])
         self.assertEqual([c.args[0] for c in run.call_args_list], [

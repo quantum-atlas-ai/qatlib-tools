@@ -1,3 +1,9 @@
+## v0.4.0 (2026-12-08)
+
+- Add project-owned validation hooks and independent axiom auditing for single-library Lean repositories; no implicit paper-specific validation.
+- Bind cache publication to a successful declared verification and exact readback of both manifest aliases.
+- Add exact expected upstream revision, reject unrelated lock drift, and check mapped retired declarations and conflicting module paths.
+
 ## v0.3.1 (2026-12-05)
 
 - Publish Lake's current root-package archives before inherited revisions and keep repaired mappings within the package's cache scope.

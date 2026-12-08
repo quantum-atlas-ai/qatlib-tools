@@ -85,3 +85,7 @@ qatlib-env conflicts --package MyLib
 | 项目静态检查、构建和消费者探针 | 按各仓标准核对目录、引用、元数据及接口可用性；可通过 `qatlib-env ci lint` 和 `qatlib-env ci build` 接入项目流程 |
 
 只有将依赖锁、接口调用、旧副本清退与书目变更放在同一张验证通过的 PR 中同步切换，下游主线才能持续提供完整可用的接口。以上命令均为各自独立的准备与检查步骤，遇到失败应修复后再行合入。
+
+## 精确回切与改名清退
+
+使用 `qatlib-env promotion bump-lock --package Qatlib --expected-rev <40位实际SHA>` 核验目标锁且拒绝其他依赖漂移；失败恢复 manifest。使用 `promotion check-retired --migration-map <toml>` 核验映射的旧声明不再存在且新目标真实存在。同路径不同内容也视为冲突。

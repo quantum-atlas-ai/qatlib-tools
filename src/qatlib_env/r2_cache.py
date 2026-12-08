@@ -471,20 +471,31 @@ open Lake System
 
 
 def verified_upload_plan(repo: Path, env: dict[str, str], *, build: bool = False) -> dict:
-    """Validate complete targets and kernel audit before constructing any upload."""
+    """Validate complete targets and the declared audit before constructing any upload."""
     from .ci import complete_outputs_manifest
     from .checkpoint import local_identity
+    from .validation import load_verification
     repo = Path(repo).resolve()
     profile = detect_repo_profile(repo)
+    verification = load_verification(repo)
     identity = _source_identity(repo, profile, env)
     files_identity = local_identity(repo)
     output = repo / ".lake/outputs.jsonl"
     if build:
         _run(repo, env, ["lake", "--fail-fast", "build", *profile["build_args"], "-o", str(output)])
     # A prior partial output file is not evidence.  Both complete build
-    # freshness and the repository's kernel audit must succeed on this run.
+    # freshness and the repository's declared verification must succeed on this run.
     _run(repo, env, ["lake", "--no-build", "build", *profile["build_args"]])
-    _run(repo, env, ["lake", "test"])
+    verified = False
+    if verification.runs_test:
+        _run(repo, env, ["lake", "test"])
+        verified = True
+    for command in verification.audit_commands():
+        _run(repo, env, command)
+        verified = True
+    if not verified:
+        raise ValueError("refusing to publish: project declares no test driver and no audit; "
+                         "a verified build is not a kernel audit")
     if not output.is_file():
         raise ValueError("no output manifest; run cache upload --build first")
     complete_outputs_manifest(repo, output, Path(env["LAKE_CACHE_DIR"]), None, env)
