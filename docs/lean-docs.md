@@ -14,7 +14,7 @@ qatlib-retrieve query --cite GilyenSuLowWiebe2019
 
 `index` 成功时进程退出码为 0，并且没有启动 Lean 编译器或 Lake，也没有联网补齐依赖或申请构建配额。`query` 成功时打印命中声明的位置。打开那个文件，用命中结果里的源码签名和外层 `section` 的 `variable` 核对隐式前提。上面的查询字符串是示例；换成你要找的词或引用键。
 
-`qatlib-retrieve index` 静态扫描 Lake TOML 定义的本地正式库、已按锁检出的受支持 Git 依赖，以及这些仓库中的 `docs/references.bib`。尚未检出的依赖会被跳过并给出提示。扫描以各源码仓的正式库根为基准，自动排除 `.git`、`.lake`、`.venv` 和 `.agent-tasks`。首次建索引之后，用 `qatlib-retrieve index --changed` 做增量更新。
+`qatlib-retrieve index` 静态扫描 Lake TOML 定义的本地正式库、已按锁检出的受支持 Git 依赖，以及这些仓库中的 `docs/references.bib`。如果 Dev 使用 Metadata v4 的固定书目投影，工具只允许已提交的 `docs/references.bib → ../.qatlib-metadata/metadata/references.bib`，核对 Gitlink、实际 Git blob 和 Public Qatlib 锁；任意其他符号链接、失配或变更均拒绝，而不是退回旧书目。尚未检出的依赖会被跳过并给出提示。扫描以各源码仓的正式库根为基准，自动排除 `.git`、`.lake`、`.venv` 和 `.agent-tasks`。首次建索引之后，用 `qatlib-retrieve index --changed` 做增量更新。
 
 默认索引路径为 `${QATLIB_HOME:-~/.qatlib}/retrieve/<corpus-key>.sqlite3`，其中 `<corpus-key>` 取解析后的项目根绝对路径的 SHA-256 前 24 个十六进制字符。可以用 `--project` 指定项目，或用 `--db` 另选索引文件，但所选路径必须位于所有纳入索引的源码仓之外。新索引还没建立时，查询命令可以只读打开旧目录 `${XDG_CACHE_HOME:-~/.cache}/qatlib/retrieve/` 中的对应文件。直接运行 `index` 会在新目录重建。若本地只有旧索引，第一次 `index --changed` 同样会在新目录全量重建，并保留旧文件。
 

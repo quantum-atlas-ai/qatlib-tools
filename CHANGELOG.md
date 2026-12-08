@@ -1,3 +1,7 @@
+## v0.4.1 (2026-12-08)
+
+- Accept the exact Git-pinned Metadata v4 bibliography projection in offline proof retrieval; reject arbitrary symlinks, mismatched Public locks and modified Metadata files.
+
 ## v0.4.0 (2026-12-08)
 
 - Add project-owned validation hooks and independent axiom auditing for single-library Lean repositories; no implicit paper-specific validation.
