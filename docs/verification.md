@@ -133,3 +133,17 @@ lake check --paranoid
 `lake env leanchecker --fresh ExampleLib` 调用工具链自带的官方二进制，从零环境重放目标模块及其全部依赖（注：仅当项目在 `lakefile` 中显式声明了同名可执行目标时才使用 `lake exe leanchecker`；此外，内核重放本身视合法的 `axiom` 声明为合规输入，因此它与上一节的公理白名单审计互为补充，不能互相替代）。[Lean 4.35 检查器源码](https://github.com/leanprover/lean4/blob/v4.35.0/src/LeanChecker.lean)
 
 在支持 Bubblewrap 沙箱的 Linux 环境中，`lake check --paranoid` 会构建默认目标、导出声明级中间表示，并自动串联官方内核与随附检查器复核。更高规格的发布验收可将同一份 NDJSON 导出同时送入用 Lean 自身重写的 [`lean4lean`](https://arxiv.org/abs/2403.14064)，以及完全独立实现的外部检查器 [`nanoda`](https://github.com/ammkrn/nanoda_lib) 与 [`con-leche`](https://github.com/leanprover/con-leche)，一并归档导出文件哈希、各检查器版本号与核验结论。若单独对外部传入文件运行 `lake check --from-export FILE --paranoid`，所得结论仅对该导出文件本身负责；要将其追溯回特定源码提交，还须配套保存受控构建与导出的完整溯源记录。[Lean 4.35 发布说明](https://lean-lang.org/doc/reference/4.35.0/releases/v4.35.0/)
+
+## 项目拥有验证契约（单库）
+
+项目提交 `qatlib-env.toml`，例如：
+
+```toml
+[validation]
+audit = ["lake", "exe", "audit", "{modules}"]
+
+[ci]
+lint = [["python", "-B", "-m", "my_project.check_metadata"]]
+```
+
+审计命令是 argv，不经过 shell；`{modules}` 扩展为本次选择的模块。没有 Lake `testDriver` 不再默认执行 `lake test`，但声明 audit 后必须通过它，失败立即阻塞。现有真实 testDriver 仍运行；若显式 `test=false` 关闭它，须声明独立 audit。无测试驱动或 audit 的普通项目仅得到 build 检查，不声称内核已审计且不能发布受信任缓存。`[ci].lint` 是项目提供的检查入口；历史 metadata adapter 仅可显式配置，不自动发现，也不把具体 Paper schema 或评级放进工具。配置只能来自项目文件，不能由本机/runner 覆盖。

@@ -258,7 +258,7 @@ def inventory(repo: Path, root: str, *, allowed_layers: tuple[str, ...] | None =
 
 def check_duplicates(source_repo: Path, public_repo: Path, *, source_root: str,
                      public_root: str | None = None, allowed_layers: tuple[str, ...] | None = None,
-                     skip_prefixes: tuple[str, ...] = ()) -> tuple[list[str], dict[str, int]]:
+                     skip_prefixes: tuple[str, ...] = (), renames: tuple[dict, ...] = ()) -> tuple[list[str], dict[str, int]]:
     """Compare supplied inventories; callers must verify the Public lock first.
 
     downstream adapters pass their configured source root explicitly; the
@@ -279,7 +279,23 @@ def check_duplicates(source_repo: Path, public_repo: Path, *, source_root: str,
                       + ', '.join(public.declarations[name]))
     identical = sorted(name for name in source.files.keys() & public.files.keys()
                        if source.files[name] == public.files[name])
+    collisions = sorted(source.files.keys() & public.files.keys())
     errors.extend(f'promoted module remains in {source_root}: {name}' for name in identical)
+    errors.extend(f'conflicting module path in {source_root}: {name}' for name in collisions if name not in identical)
+    if renames:
+        from .lean_declarations import name_parts
+        def contains(inv, root, name):
+            parts = name_parts(name)
+            if parts[0] != root.split("/")[-1]:
+                return False
+            rest = tuple(parts[1:])
+            return rest in inv.declarations or "/".join(rest)+".lean" in inv.files
+        for row in renames:
+            if contains(source, source_root, row["old"]):
+                errors.append("mapped retired source remains: "+row["old"])
+            if not contains(public, public_root, row["new"]):
+                errors.append("mapped public destination missing: "+row["new"])
+
     return errors, {'source_files': len(source.files), 'public_files': len(public.files),
                     'source_public': len(source.declarations), 'public_declarations': len(public.declarations),
-                    'duplicate_declarations': len(overlaps), 'identical_modules': len(identical)}
+                    'duplicate_declarations': len(overlaps), 'identical_modules': len(identical), 'colliding_module_paths': len(collisions)}

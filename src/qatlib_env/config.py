@@ -21,6 +21,10 @@ ROUTE_DEFAULTS = {"source_roots": ["."], "cache_dir": ".lake", "local_pool_mib":
 PROFILE_KEYS = frozenset({"repository", "workflow", "library", "tests", "ref", "cache_repository",
                           "cache_bucket", "cache_key_variable", "gitea_host", "search_source_roots",
                           "search_module_roots"})
+VALIDATION_KEYS = frozenset({"test", "audit"})
+CI_KEYS = frozenset({"lint", "legacy_metadata_adapter"})
+PASSTHROUGH_KEYS = frozenset({"validation_test", "validation_audit", "ci_lint",
+                              "ci_legacy_metadata_adapter"})
 ENV_FIELDS = {
     "source_roots": ("QATLIB_SOURCE_ROOTS",), "cache_dir": ("QATLIB_CACHE_DIR",),
     "search_source_roots": ("QATLIB_SEARCH_SOURCE_ROOTS",),
@@ -132,9 +136,11 @@ def read_layer(path: Path, *, explicit: bool = False) -> dict:
     data = tool.get("qatlib-env", {}) if path.name == "pyproject.toml" else tool.get("qatlib-env", raw)
     if not isinstance(data, dict):
         raise ValueError(f"{path}: qatlib-env must be a TOML table")
-    result = _validate({k: v for k, v in data.items() if k not in {"resources", "budget"}}, str(path))
+    result = _validate({k: v for k, v in data.items()
+                        if k not in {"resources", "budget", "validation", "ci"}}, str(path))
     for section, allowed in (("resources", RESOURCE_KEYS | {"default_jobs", "default_memory_mib"}),
-                             ("budget", BUDGET_DEFAULTS.keys())):
+                             ("budget", BUDGET_DEFAULTS.keys()),
+                             ("validation", VALIDATION_KEYS), ("ci", CI_KEYS)):
         nested = data.get(section, {})
         if not isinstance(nested, dict):
             raise ValueError(f"{path}: {section} must be a TOML table")
@@ -142,7 +148,49 @@ def read_layer(path: Path, *, explicit: bool = False) -> dict:
         if unknown:
             kind = "resource" if section == "resources" else section
             raise ValueError(f"{path}: unknown {kind} options: {', '.join(sorted(unknown))}")
-        result.update(_validate(nested, f"{path}.{section}"))
+        if section == "validation":
+            result.update(_validate_validation(nested, f"{path}.{section}"))
+        elif section == "ci":
+            result.update(_validate_ci(nested, f"{path}.{section}"))
+        else:
+            result.update(_validate(nested, f"{path}.{section}"))
+    return result
+
+
+def _validate_validation(values: Mapping[str, object], source: str) -> dict:
+    result = {}
+    if "test" in values:
+        if type(values["test"]) is not bool:
+            raise ValueError(f"{source}: test must be a boolean")
+        result["validation_test"] = values["test"]
+    if "audit" in values:
+        audit = values["audit"]
+        if (not isinstance(audit, (list, tuple)) or not audit
+                or not all(isinstance(item, str) and item.strip() for item in audit)):
+            raise ValueError(f"{source}: audit must be a nonempty array of command arguments")
+        if sum(item == "{modules}" for item in audit) > 1:
+            raise ValueError(f"{source}: audit may contain the {{modules}} placeholder at most once")
+        result["validation_audit"] = (tuple(audit),)
+    return result
+
+
+def _validate_ci(values: Mapping[str, object], source: str) -> dict:
+    result = {}
+    if "lint" in values:
+        hooks = values["lint"]
+        if (not isinstance(hooks, (list, tuple))
+                or not all(isinstance(hook, (list, tuple)) and hook
+                           and all(isinstance(argument, str) and argument.strip() for argument in hook)
+                           for hook in hooks)):
+            raise ValueError(f"{source}: lint must be an array of nonempty command arrays")
+        result["ci_lint"] = tuple(tuple(hook) for hook in hooks)
+    if "legacy_metadata_adapter" in values:
+        adapter = values["legacy_metadata_adapter"]
+        if not isinstance(adapter, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", adapter):
+            raise ValueError(f"{source}: legacy_metadata_adapter must be a Python package name")
+        result["ci_legacy_metadata_adapter"] = adapter
+    if "lint" in values and "legacy_metadata_adapter" in values:
+        raise ValueError(f"{source}: configure either ci.lint hooks or legacy_metadata_adapter, not both")
     return result
 
 
@@ -194,7 +242,10 @@ class EnvConfig:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> "EnvConfig":
-        values = _validate(data, "configuration")
+        passthrough = {key: data[key] for key in PASSTHROUGH_KEYS if key in data}
+        values = _validate({key: value for key, value in data.items() if key not in passthrough},
+                           "configuration")
+        values.update(passthrough)
         defaults = {**ROUTE_DEFAULTS, **BUDGET_DEFAULTS, **values}
         return cls(source_roots=tuple(defaults["source_roots"]), cache_dir=defaults["cache_dir"],
                    local_pool_mib=defaults["local_pool_mib"], local_pool_cpu=defaults["local_pool_cpu"],
@@ -218,6 +269,8 @@ def load_config(project: str | Path = ".", env: Mapping[str, str] | None = None,
     environment = os.environ if env is None else env
     merged, sources = {}, dict.fromkeys(ROUTE_DEFAULTS.keys() | BUDGET_DEFAULTS.keys(), "automatic")
     for source, values in layers(Path(project).resolve(), environment):
+        if not source.startswith("workspace:") and set(values) & PASSTHROUGH_KEYS:
+            raise ValueError("verification and CI hooks must be declared in project configuration, not a local/runner/user override")
         merged.update(values)
         sources.update(dict.fromkeys(values, source))
     for key, variables in ENV_FIELDS.items():
