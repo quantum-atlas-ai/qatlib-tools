@@ -111,6 +111,43 @@ class Corpus:
                         yield repo, relative, path.relative_to(source).with_suffix('').as_posix().replace('/', '.')
 
 
+def metadata_bibliography(root: Path, revision: str | None, mirror: Path) -> tuple[bytes, Path, bytes]:
+    """Read only the designated, committed v4 Metadata projection at its Gitlink.
+
+    No arbitrary symlinks or alternate paths are accepted. The bytes read from
+    the local worktree must exactly match the pinned Metadata Git objects.
+    """
+    target = "../.qatlib-metadata/metadata/references.bib"
+    if not revision or os.readlink(mirror) != target or git(root, "show", f"{revision}:docs/references.bib") != target:
+        raise ValueError(f"unrecognized bibliography symlink: {mirror}")
+    entry = git(root, "ls-tree", revision, "--", ".qatlib-metadata").split()
+    if len(entry) != 4 or entry[:2] != ["160000", "commit"] or entry[3] != ".qatlib-metadata":
+        raise ValueError("Metadata bibliography requires an exact tracked Gitlink")
+    pin = entry[2]
+    checkout = root / ".qatlib-metadata"
+    if checkout.is_symlink() or not checkout.is_dir() or Path(git(checkout, "rev-parse", "--show-toplevel").strip()).resolve() != checkout:
+        raise ValueError("Metadata Gitlink checkout missing or invalid")
+    if git(checkout, "rev-parse", "HEAD^{commit}").strip() != pin:
+        raise ValueError("Metadata bibliography checkout differs from the tracked Gitlink")
+    manifest = checkout / "metadata/manifest.json"
+    bib = checkout / "metadata/references.bib"
+    if (checkout / "metadata").is_symlink() or manifest.is_symlink() or bib.is_symlink():
+        raise ValueError("Metadata bibliography and manifest must be ordinary pinned files")
+    def checked(path: Path) -> bytes:
+        raw = git_bytes(checkout, "show", f"{pin}:{path.relative_to(checkout).as_posix()}")
+        if path.read_bytes().replace(b"\r\n", b"\n") != raw.replace(b"\r\n", b"\n"):
+            raise ValueError(f"pinned Metadata file differs from Git blob: {path}")
+        return raw.replace(b"\r\n", b"\n")
+    manifest_bytes = checked(manifest)
+    metadata = json.loads(manifest_bytes)
+    locks = json.loads((root / "lake-manifest.json").read_text(encoding="utf-8"))
+    public = [p.get("rev") for p in locks.get("packages", []) if p.get("name") == "Qatlib"]
+    paired = [p.get("commit") for p in metadata.get("libraries", []) if p.get("namespace") == "Qatlib"]
+    if metadata.get("schema_version") != 4 or len(public) != 1 or paired != public:
+        raise ValueError("Metadata bibliography does not match the locked Public Qatlib")
+    return checked(bib), manifest, manifest_bytes
+
+
 def discover(project: str | Path | None = None, *, source_only: bool = False) -> Corpus:
     root = project_root(project)
     inputs: dict[str, str] = {}
@@ -163,7 +200,16 @@ def discover(project: str | Path | None = None, *, source_only: bool = False) ->
             raise ValueError(f'{path}: checkout {revision} differs from locked revision {pin}')
         read(path / 'lean-toolchain', path)
         read(path / 'lake-manifest.json', path)
-        bib_text = '' if source_only else read(path / 'docs/references.bib', path).decode('utf-8')
+        bib_path = path / 'docs/references.bib'
+        if source_only:
+            bib_text = ''
+        elif bib_path.is_symlink():
+            raw, metadata_manifest, manifest_bytes = metadata_bibliography(path, revision, bib_path)
+            inputs[str(bib_path)] = digest(raw)
+            inputs[str(metadata_manifest)] = digest(manifest_bytes)
+            bib_text = raw.decode('utf-8')
+        else:
+            bib_text = read(bib_path, path).decode('utf-8')
         if bib_text:
             entries, errors = parse_bibliography_entries(
                 bib_text, str(path / 'docs/references.bib'), allow_empty=pin is None)

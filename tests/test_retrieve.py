@@ -414,6 +414,45 @@ def test_locked_dependency_discovery_bibliography_and_pin(corpus):
         query(corpus, 'up')
 
 
+def test_pinned_v4_metadata_bibliography_projection(corpus):
+    project, _, db = corpus
+    public = "a" * 40
+    (project / "lake-manifest.json").write_text(json.dumps({"packages": [{"name": "Qatlib", "type": "git", "rev": public}]}))
+    meta = project / ".qatlib-metadata"
+    (meta / "metadata").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(meta)], check=True)
+    manifest = meta / "metadata/manifest.json"
+    manifest.write_text(json.dumps({"schema_version": 4, "libraries": [{"namespace": "Qatlib", "commit": public}]}))
+    bib = meta / "metadata/references.bib"
+    content = "@article{Paper2026, title={P}}\n@book{Local2026, title={L}}\n"
+    bib.write_text(content)
+    snapshot(meta)
+    mirror = project / "docs/references.bib"
+    mirror.unlink()
+    mirror.symlink_to("../.qatlib-metadata/metadata/references.bib")
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    snapshot(project)
+    assert discover(project).bibliography == {"Paper2026", "Local2026"}
+    build(corpus)
+    assert query(corpus, "phaseGap")["results"]
+    bib.write_text("@misc{Unpinned, title={Wrong}}")
+    with pytest.raises(ValueError, match="differs from Git blob"):
+        discover(project)
+    snapshot(meta)
+    with pytest.raises(ValueError, match="tracked Gitlink"):
+        discover(project)
+    snapshot(project)
+    manifest.write_text(json.dumps({"schema_version": 4, "libraries": [{"namespace": "Qatlib", "commit": "b"*40}]}))
+    snapshot(meta)
+    snapshot(project)
+    with pytest.raises(ValueError, match="locked Public"):
+        discover(project)
+    mirror.unlink()
+    mirror.symlink_to("../.qatlib-metadata/metadata/manifest.json")
+    with pytest.raises(ValueError, match="unrecognized bibliography symlink"):
+        discover(project)
+
+
 @pytest.mark.parametrize('stored_eol, checkout_eol', [(b'\n', b'\r\n'), (b'\r\n', b'\n')])
 def test_locked_dependency_text_identity_survives_checkout_eol(corpus, stored_eol, checkout_eol):
     project, _, _ = corpus
