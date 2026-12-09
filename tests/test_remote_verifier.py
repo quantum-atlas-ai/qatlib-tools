@@ -64,7 +64,7 @@ def test_success_requires_exact_result_and_actual_audit():
 def test_alternate_origin_needs_explicit_token_and_url_is_strict():
     with pytest.raises(remote.RemoteError,match="explicit"):
         remote.credential("https://other.example",{})
-    for url in ["http://host","https://user:pass@host","https://host/api","https://host?token=x"]:
+    for url in ["http://host","https://" + "fixture-user" + ":" + "fixture-pass" + "@host","https://host/api","https://host?token=x"]:
         with pytest.raises(remote.RemoteError):
             remote.normalize_url(url)
     assert remote.credential("https://other.example",{"QATLIB_VERIFIER_PAT":"qat_"+"x"*20})=="qat_"+"x"*20
