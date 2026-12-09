@@ -2,6 +2,87 @@
 
 Lean's trustworthiness rests on a strict architectural separation between *proof search* and *kernel checking*: tactics, metaprograms, and AI search loops are free to explore and misfire, because the kernel ultimately checks only the submitted declaration and proof term against the typing judgment `Γ ⊢ p : P`. Yet a green build is only part of engineering acceptance—reviewers must also verify that the type `P` faithfully captures the intended mathematical statement, and account for every axiom, precompiled artifact, and checker binary in the trusted computing base.
 
+<a id="remote-verifier"></a>
+## Remote Lean verifier: build and axiom audit on a pinned snapshot
+
+[Qatlib Lean Verification](https://lean-lsp.qatlas.chenzhaoyun.com) accepts one or more Lean source files, builds them against an immutable public Qatlib snapshot on the server, and independently checks their transitive axiom closure. It is a remote verification queue, not the editor's interactive LSP session; keep using `qatlib-lsp check` for immediate local diagnostics. A remote `passed` result does not replace final repository CI, verification of the complete dependency combination, or review of fidelity to the original mathematical statement.
+
+### Revision and authentication
+
+Read the Qatlib `rev` from the target repository's `lake-manifest.json` and compare it with the service's active revision. Stop on any mismatch: do not submit the job, and do not present a green result from an older snapshot as verification of the current lock.
+
+```bash
+set -euo pipefail
+BASE=https://lean-lsp.qatlas.chenzhaoyun.com
+PROJECT="$PWD"
+REV="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(next(p["rev"] for p in m["packages"] if p["name"] == "Qatlib"))' "$PROJECT/lake-manifest.json")"
+HEALTH="$(curl -fsS "$BASE/healthz")"
+ACTIVE="$(jq -r .revision <<<"$HEALTH")"
+printf '%s\n' "$HEALTH"
+test "$ACTIVE" = "$REV"
+```
+
+Authentication requires a QAtlas PAT authorized for the verifier. Read it from the existing CLI login; never put the PAT in source code, request JSON, command tracing or logs:
+
+```bash
+PAT="$(qatlas auth token --server-url https://qatlas.chenzhaoyun.com)"
+```
+
+### Submit a minimal module and inspect the terminal state
+
+This example creates source and request files in a separate temporary directory rather than the target repository. A request contains `key`, `revision` and `files`; each `files` key is a relative module path and each value is the complete UTF-8 source.
+
+```bash
+SCRATCH="$(mktemp -d)"
+cd "$SCRATCH"
+cat > Result.lean <<'LEAN'
+module
+public import Qatlib.Foundations.DiscreteSteps.AdditiveBudget.AdditiveBudget
+
+@[expose] public section
+
+theorem demo : True := by trivial
+LEAN
+
+jq -n --arg revision "$REV" --arg key "demo-$(date +%s)-$$" \
+  --rawfile src Result.lean \
+  '{key:$key,revision:$revision,files:{"Demo/Result.lean":$src}}' > request.json
+
+JOB="$(curl -fsS -X POST "$BASE/api/verifier/jobs" \
+  -H "Authorization: Bearer $PAT" \
+  -H 'Content-Type: application/json' \
+  --data-binary @request.json | jq -r .id)"
+```
+
+A successful submission returns HTTP 202 and a job ID. Poll your own job. Only terminal `passed` with an actual `AXIOM_AUDIT_OK` diagnostic counts as success:
+
+```bash
+for _ in {1..120}; do
+  RESPONSE="$(curl -fsS "$BASE/api/verifier/jobs/$JOB" \
+    -H "Authorization: Bearer $PAT")"
+  STATE="$(jq -r '.state // .status // "error"' <<<"$RESPONSE")"
+  if test "$STATE" = passed; then
+    jq . <<<"$RESPONSE"
+    jq -e '.result.diagnostic | contains("AXIOM_AUDIT_OK")' <<<"$RESPONSE"
+    break
+  elif test "$STATE" = failed || test "$STATE" = error; then
+    jq . <<<"$RESPONSE"
+    exit 1
+  fi
+  sleep 5
+done
+test "$STATE" = passed
+```
+
+`queued` and `running` are not passes. `failed` means Lean or the axiom audit failed; inspect and fix the diagnostics. `error` is an environment or execution failure, not a mathematical conclusion. Timeouts, access rejection and revision mismatches must never be recorded as successful verification.
+
+### Multiple files, idempotency and resource boundaries
+
+- Include unpublished local modules and their uninstalled local import dependencies in `files`, keeping paths consistent with imports. Installed public Qatlib modules come from the snapshot: do not upload or shadow them, and never place credentials in source files.
+- For one identity, retrying the same request key, revision and file set is idempotent. Use a new key after changing any file so that an old job cannot be mistaken for the new source.
+- The total source size is approximately 1 MiB per request, with independent memory, CPU and time limits per job. Use it for small complete closures and critical consumers, not as a substitute for a full-repository build.
+- Record the job ID, actual `revision`, source `digest`, terminal state and audit output in the receipt. Mathematical snapshot updates and webpage documentation updates are separate processes; always trust `/healthz` and the job's actual returned revision.
+
 ## Five Common Skepticisms and Verification Boundaries
 
 Debates around large formalization efforts and AI-generated proofs often blur what the Lean kernel enforces automatically with what specification review must establish separately. The table below maps five recurring concerns onto Lean's underlying mechanics, concrete engineering gates, and the exact scope of each guarantee:

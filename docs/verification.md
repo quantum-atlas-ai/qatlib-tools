@@ -2,6 +2,87 @@
 
 Lean 的可靠性建立在“证明搜索”与“内核验算”彻底解耦之上：战术脚本、元程序乃至 AI 搜索过程尽可以反复试错，内核只对最终提交到环境 `Γ` 中的声明与证明项做类型检验（`Γ ⊢ p : P`）。不过，一次完整的工程验收不止于编译通过——复核者还需要确认命题 `P` 的定义与假设忠实表达了目标问题，并厘清整个结论究竟建立在哪些公理、预编译工件和检查器实现之上。
 
+<a id="remote-verifier"></a>
+## 远程 Lean verifier：固定快照构建与公理审计
+
+[Qatlib Lean Verification](https://lean-lsp.qatlas.chenzhaoyun.com) 接收一个或一组 Lean 源文件，在服务器的不可变公开 Qatlib 快照上编译，并独立检查传递公理闭包。它是远程验收队列，不是编辑器里的即时 LSP 会话；本地即时诊断仍使用 `qatlib-lsp check`。远程 `passed` 也不替代最终仓库 CI、完整依赖组合验证或原命题忠实度审阅。
+
+### 版本与认证
+
+在目标 Lean 仓库根目录读取本地 `lake-manifest.json` 的 Qatlib `rev`，再与服务的活动 revision 比较。两者不一致时停止，不提交任务，也不把旧快照的绿色结果当作当前锁的验证。
+
+```bash
+set -euo pipefail
+BASE=https://lean-lsp.qatlas.chenzhaoyun.com
+PROJECT="$PWD"
+REV="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(next(p["rev"] for p in m["packages"] if p["name"] == "Qatlib"))' "$PROJECT/lake-manifest.json")"
+HEALTH="$(curl -fsS "$BASE/healthz")"
+ACTIVE="$(jq -r .revision <<<"$HEALTH")"
+printf '%s\n' "$HEALTH"
+test "$ACTIVE" = "$REV"
+```
+
+认证使用已获 verifier 授权的 QAtlas PAT。只从现有 CLI 登录中读取，不把 PAT 写入源码、请求 JSON、命令回显或日志：
+
+```bash
+PAT="$(qatlas auth token --server-url https://qatlas.chenzhaoyun.com)"
+```
+
+### 提交最小模块并查询终态
+
+以下示例在独立临时目录生成源码和请求，不污染目标仓库。请求包含 `key`、`revision` 和 `files`；`files` 的键是模块相对路径，值是完整 UTF-8 源码。
+
+```bash
+SCRATCH="$(mktemp -d)"
+cd "$SCRATCH"
+cat > Result.lean <<'LEAN'
+module
+public import Qatlib.Foundations.DiscreteSteps.AdditiveBudget.AdditiveBudget
+
+@[expose] public section
+
+theorem demo : True := by trivial
+LEAN
+
+jq -n --arg revision "$REV" --arg key "demo-$(date +%s)-$$" \
+  --rawfile src Result.lean \
+  '{key:$key,revision:$revision,files:{"Demo/Result.lean":$src}}' > request.json
+
+JOB="$(curl -fsS -X POST "$BASE/api/verifier/jobs" \
+  -H "Authorization: Bearer $PAT" \
+  -H 'Content-Type: application/json' \
+  --data-binary @request.json | jq -r .id)"
+```
+
+成功提交返回 HTTP 202 和 job ID。轮询自己的任务，只有终态 `passed` 且诊断中实际出现 `AXIOM_AUDIT_OK` 才算通过：
+
+```bash
+for _ in {1..120}; do
+  RESPONSE="$(curl -fsS "$BASE/api/verifier/jobs/$JOB" \
+    -H "Authorization: Bearer $PAT")"
+  STATE="$(jq -r '.state // .status // "error"' <<<"$RESPONSE")"
+  if test "$STATE" = passed; then
+    jq . <<<"$RESPONSE"
+    jq -e '.result.diagnostic | contains("AXIOM_AUDIT_OK")' <<<"$RESPONSE"
+    break
+  elif test "$STATE" = failed || test "$STATE" = error; then
+    jq . <<<"$RESPONSE"
+    exit 1
+  fi
+  sleep 5
+done
+test "$STATE" = passed
+```
+
+`queued` 和 `running` 都不是通过；`failed` 表示 Lean 或公理审计失败，应读取诊断修复；`error` 是环境或执行异常，不是数学结论。超时、访问拒绝和版本失配同样不能记为验证成功。
+
+### 多文件、幂等与资源边界
+
+- 在 `files` 中同时提供本仓未公开模块及其尚未安装的本地 import 依赖，路径与 import 保持一致。已安装的公开 Qatlib 模块由快照提供，不要上传或覆盖它们，也不要在源码中携带任何凭据。
+- 同一身份下，相同 request key、revision 和文件组的重试是幂等的；文件组改变后必须使用新的 key，避免误读旧任务。
+- 请求源码总量约 1 MiB，每个任务有独立内存、CPU 和时间限制。它适合小型完整闭包与关键消费者，不适合冒充整仓全量构建。
+- 保存回执时记录 job ID、实际 `revision`、源码 `digest`、终态和审计输出。固定数学快照更新与网页说明更新是独立过程，始终以 `/healthz` 和任务返回的实际 revision 为准。
+
 ## 五类常见质疑与验证边界
 
 围绕大型形式化项目与 AI 辅助证明的争议，往往混淆了“内核管什么”与“规格审计管什么”。下表将五类典型风险拆解为底层机制、工程防线与实际保证范围：

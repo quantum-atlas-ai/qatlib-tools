@@ -21,7 +21,7 @@
 
 ## <a id="overview"></a>Pick a path
 
-The handbook covers environment setup, builds, retrieval, and pull-request checks for [Qatlib](https://github.com/quantum-atlas-ai/qatlib). You can use `qatlib-env`, `qatlib-lsp`, `qatlib-retrieve`, and `qatlib-forge` independently in other [Lean 4](https://lean-lang.org/) projects. Use `git`, `gh`, `tea`, `gt`, and `lake` directly to inspect branches, open pull requests, and build individual targets.
+The handbook covers environment setup, builds, retrieval, and pull-request checks for [Qatlib](https://github.com/quantum-atlas-ai/qatlib). You can use `qatlib-env`, `qatlib-lsp`, `qatlib-retrieve`, and `qatlib-forge` independently in other [Lean 4](https://lean-lang.org/) projects. Use `git`, `gh`, `tea`, `gt`, and `lake` directly to inspect branches, open pull requests, and build individual targets. For a remote build and axiom audit on a pinned public Qatlib snapshot, see the [remote verifier](docs/en/verification.md#remote-verifier); it is separate from the local LSP and does not replace full-repository CI.
 
 Read the English handbook online at <https://quantum-atlas-ai.github.io/qatlib-tools/en/> (generated from the matching files in `docs/en/`). After installation, you can also read the handbook offline, though the offline command serves the Chinese text: `qatlib-env docs` prints this file's Chinese counterpart (`README.md`), `qatlib-env docs --list` lists the Chinese topics directly under `docs/`, and `qatlib-env docs <topic>` prints one of them.
 
