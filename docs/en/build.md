@@ -64,12 +64,14 @@ When you only need to quickly check a single file under active editing, prefer `
 ### Reuse a Lean server while editing
 
 On Unix, prepare the worktree and build the file's prerequisites first. Run
-`qatlib-env check --server File.lean` after each saved edit. It returns JSON
+`qatlib-lsp check File.lean` (also supported: `qatlib-env check --server File.lean`) after each saved edit. It returns JSON
 diagnostics and uses the same worktree-local server as `qatlib-env server-check`.
-The daemon holds a shared-pool lease while idle. Use `qatlib-env server status`
-to inspect it and `qatlib-env server stop` to release its lease immediately.
+The daemon holds a shared-pool lease while idle. Use `qatlib-lsp status`
+to inspect it and `qatlib-lsp stop` to release its lease immediately.
 Use the usual `qatlib-env check` for the import, lint, build, and kernel audit
 gate. On Windows, use the single-file Lake command above.
+
+The independent `qatlib_lsp` Python package owns the Lean session, daemon, and protocol. The old `qatlib-env server` and `server-check` commands reuse the same worktree daemon and shared resource pool. Lake projects launch through native `lake serve` to retain Lake’s file setup and dependency handling.
 
 <a id="cache-flags"></a>
 

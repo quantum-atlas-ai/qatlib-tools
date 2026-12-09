@@ -21,9 +21,9 @@ def main(argv: list[str] | None = None) -> int:
         return cli_main(args[1:])
     index = 2 if args[:1] == ["--project"] else 0
     if args[index:index + 1] in (["server"], ["server-check"]):
-        from qatlib_env.server import main as server_main
+        from qatlib_lsp import main as server_main
         action = ["check"] if args[index] == "server-check" else []
-        return server_main([*args[:index], *action, *args[index + 1:]])
+        return server_main([*args[:index], *action, *args[index + 1:]], prog="qatlib-env server")
     from qatlib_env.workspace import cli_main
     return cli_main(args)
 

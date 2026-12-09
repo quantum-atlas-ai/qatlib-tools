@@ -1183,14 +1183,14 @@ def main(argv=None):
         if (args.modules or cli or args.offline or args.no_prepare or args.allow_local_heavy
                 or args.full_gate or args.policy != "auto" or args.source_root is not None):
             parser.error("check --server accepts one file, --project, and GitHub transport options only")
-        from qatlib_env.server import main as server_main
+        from qatlib_lsp import main as server_main
 
         server_args = ["check", "--project", str(project), str(args.server.resolve())]
         if args.gh_proxy == "":
             server_args.append("--no-gh-proxy")
         elif args.gh_proxy is not None:
             server_args.append(f"--gh-proxy={args.gh_proxy}")
-        return server_main(server_args)
+        return server_main(server_args, prog="qatlib-env check --server")
     if args.command == "conflicts":
         from qatlib_env.conflicts import main as conflicts_main
         selected = ["--package", args.package]
