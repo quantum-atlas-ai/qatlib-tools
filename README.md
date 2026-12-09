@@ -21,6 +21,8 @@
 
 ## <a id="overview"></a>从这里选一条路
 
+独立的 Lean 语言服务入口为 `qatlib-lsp`，提供单文件诊断、工作树会话状态和释放；原 `qatlib-env server` 入口保持兼容。
+
 手册介绍 [Qatlib](https://github.com/quantum-atlas-ai/qatlib) 的环境准备、构建、检索和提交核验流程。`qatlib-env`、`qatlib-retrieve` 和 `qatlib-forge` 可独立使用，也适用于其他 [Lean 4](https://lean-lang.org/) 项目。查看分支、创建拉取请求和编译单个目标，仍直接使用 `git`、`gh`、`tea`、`gt` 和 `lake`。
 
 在线手册位于 <https://quantum-atlas-ai.github.io/qatlib-tools/>。安装完成后，也可以在终端离线查阅：`qatlib-env docs` 打印本文件，`qatlib-env docs --list` 列出 `docs/` 目录下的全部中文专题，`qatlib-env docs <专题>` 打印对应专题正文。英文网页由 `docs/en/` 中的同名专题生成，离线命令读取的均为中文原文。

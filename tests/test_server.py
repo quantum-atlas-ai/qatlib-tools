@@ -100,6 +100,21 @@ def daemon_env(tmp_path, monkeypatch):
     return env
 
 
+def test_independent_lsp_module_and_compatibility_alias():
+    from qatlib_lsp import server as standalone
+    from qatlib_lsp import check_file, status, stop
+    assert standalone is server
+    assert check_file is standalone.check_file
+    assert status is standalone.status
+    assert stop is standalone.stop
+
+
+def test_lake_project_uses_native_lake_serve(tmp_path, monkeypatch):
+    (tmp_path / "lakefile.toml").write_text('name = "probe"\n')
+    monkeypatch.setattr(server.shutil, "which", lambda command, path=None: "/test/bin/lake" if command == "lake" else None)
+    assert server._lean_command(tmp_path, {"PATH": "/test/bin"})[:3] == ["/test/bin/lake", "serve", "--"]
+
+
 def test_server_key_includes_toolchain_lock_and_cache_identity(tmp_path):
     (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.35.0\n", encoding="utf-8")
     first = server.server_key(tmp_path, {"LAKE_CACHE_DIR": "a", "LAKE_PKG_URL_MAP": "b"})
@@ -192,6 +207,12 @@ def test_check_server_reuses_session_and_reports_failed_diagnostics(tmp_path, da
         second = json.loads(capsys.readouterr().out)
         assert not second["ok"] and second["version"] == 2
         assert second["server_key"] == first["server_key"]
+        from qatlib_lsp.__main__ import main as lsp_main
+        target.write_text("def good := 2\n", encoding="utf-8")
+        assert lsp_main(["check", "--project", str(tmp_path), str(target), "--no-gh-proxy"]) == 0
+        third = json.loads(capsys.readouterr().out)
+        assert third["ok"] and third["version"] == 3
+        assert third["server_key"] == first["server_key"]
     finally:
         server.stop(project=tmp_path, env=daemon_env)
 

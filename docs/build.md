@@ -66,11 +66,13 @@ globs = ["MyLib.*"]
 ### 编辑时复用 Lean 服务器
 
 在 Unix 上，先准备工作树并编译文件所需的依赖。每次保存后运行
-`qatlib-env check --server File.lean`，即可通过与 `qatlib-env server-check`
+`qatlib-lsp check File.lean`（兼容 `qatlib-env check --server File.lean`），即可通过与 `qatlib-env server-check`
 共用的工作树常驻服务获取 JSON 诊断。服务空闲时仍持有共享池租约。
-用 `qatlib-env server status` 查看状态，或用 `qatlib-env server stop`
+用 `qatlib-lsp status` 查看状态，或用 `qatlib-lsp stop`
 立即释放租约。导入、lint、构建和内核审计仍通过普通 `qatlib-env check`
 执行。Windows 上可使用上面的 Lake 单文件检查命令。
+
+Lean LSP 实现在独立的 `qatlib_lsp` Python 包中；保留原 `qatlib-env server` / `server-check` 入口，复用同一个工作树 daemon 和共享资源池。Lake 工程通过原生 `lake serve` 启动，以保留 Lake 的文件设置与依赖处理。
 
 <a id="cache-flags"></a>
 
