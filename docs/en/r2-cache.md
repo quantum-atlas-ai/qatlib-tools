@@ -153,3 +153,17 @@ For a separate trusted producer, run the managed build on protected `main` with 
 4. **Pages.** Confirm the exact archive restores and verifies before any Lean setup. Test a missing key, interrupted download, and bad digest separately. The missing key may take a credential-free local build path. Failed transport or verification should be visible as an error.
 
 `cache inspect` hashes committed `HEAD` objects. Its default path list comes from the checked-out profile, so run it from the matching clean checkout. `--remote` uses curl for anonymous GETs of both manifests and checks the Lake mapping structure. An HTTP `404` is a successful observation. Transport errors, unexpected HTTP statuses, and invalid manifests produce a nonzero exit status. Artifact validation requires a restore and build probe. See [stage timing and cache fallback](actions-timing.md) for the evidence to collect.
+
+### Native archives and local cold-module accounting
+
+Lake 4.35 revision manifests may map each input depHash to a complete
+`.ltar` even when the corresponding `.olean` has not been materialized
+inside a worktree. After exact locked dependency archives have passed
+native hash checks and their full mapping is registered, retain a local
+restoration receipt isolated by dependency commit and toolchain.
+Cold-module accounting only treats the dependency as warm if its receipt
+covers the complete source module count, every archive exists, and every
+registered depHash still points to the same archive. Old, ancestor,
+missing or drifted mappings are not reused. This receipt informs resource
+admission only; Lake still validates actual inputs, and Build, Lint and
+Axiom Audit remain unchanged.

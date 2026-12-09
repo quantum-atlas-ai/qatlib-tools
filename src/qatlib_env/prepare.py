@@ -489,6 +489,13 @@ def restore_repository(project: Path, package_root: Path, env: dict) -> str:
                 _register_mappings(["lake", "cache", "add", str(manifest), "--package=" + package,
                             "--service=" + config["defaultService"], scope_option + slug],
                            project, {**auth, "LAKE_CONFIG": str(config_file)})
+                if package_root != project and relative in exact_keys:
+                    # Full native hash verification and registration just
+                    # succeeded; keep the exact immutable input mapping for
+                    # warm accounting before physical oleans are unpacked.
+                    from .native_revision import record
+                    record(cache=Path(env["LAKE_CACHE_DIR"]), package=package_root.name,
+                           revision=sha, toolchain=env["ELAN_TOOLCHAIN"], manifest=manifest)
                 if package_root == project:
                     shutil.copyfile(manifest, project / ".lake/qatlas-root-cache.jsonl")
                     workspace.atomic_json(project / ".lake/qatlas-root-cache-kind.json", {
@@ -508,10 +515,6 @@ def cold_modules(project: Path, env: dict | None = None) -> int:
     count = 0
     locked_names = _locked_package_names(project)
     for root in workspace.package_roots(project):
-        if root != project:
-            from qatlib_env.budget import package_cache_warm
-            if package_cache_warm(project, root, environment):
-                continue
         config_file = root / "lakefile.toml"
         if config_file.is_file():
             config = tomllib.loads(config_file.read_text(encoding="utf-8"))
@@ -522,6 +525,7 @@ def cold_modules(project: Path, env: dict | None = None) -> int:
         else:
             continue
         seen = set()
+        outputs = []
         for library in config.get("lean_lib", []):
             source = root / library.get("srcDir", config.get("srcDir", "."))
             name = library["name"].split(".")[0]
@@ -534,8 +538,12 @@ def cold_modules(project: Path, env: dict | None = None) -> int:
                     continue
                 seen.add(path)
                 output = root / ".lake/build/lib/lean" / path.relative_to(source).with_suffix(".olean")
-                if not output.is_file():
-                    count += 1
+                outputs.append(output)
+        if root != project:
+            from qatlib_env.budget import package_cache_warm
+            if package_cache_warm(project, root, environment, expected_modules=len(outputs)):
+                continue
+        count += sum(not output.is_file() for output in outputs)
     return count
 
 

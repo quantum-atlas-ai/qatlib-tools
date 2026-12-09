@@ -1,3 +1,9 @@
+## v0.6.0 (2026-12-09)
+
+- Add the authenticated `qatlib-lsp remote-check` client for exact development source groups, including local import closure, source digest, and actual axiom-audit evidence.
+- Resolve public documentation-only revisions to the nearest compatible deployed mathematical snapshot; report requested and effective revisions separately and reject mathematical or dependency drift.
+- Recognize a warm Lake native cache only when the complete revision mapping, module identities, and materialized artifact receipts match.
+
 ## v0.5.0 (2026-12-09)
 
 - Extract the persistent Lean language-service lifecycle and diagnostics into the independent `qatlib_lsp` package and `qatlib-lsp` CLI.

@@ -228,3 +228,29 @@ lint = [["python", "-B", "-m", "my_project.check_metadata"]]
 ```
 
 Commands are argv, not shell text. `{modules}` expands to the selected modules. Without a Lake `testDriver`, no implicit `lake test` is run; a declared audit must succeed. An existing test driver still runs unless deliberately replaced by an independent audit with `test=false`. A project declaring neither gets a build check, not a kernel-audit claim, and cannot publish trusted cache mappings. The project supplies `[ci].lint` checks. A legacy metadata adapter must be explicitly configured; Paper schemas and coverage ratings do not belong in this package. Machine or runner configuration cannot override the project contract.
+
+### Deployed remote verifier (distinct from local LSP)
+
+A Dev workspace locked to public Qatlib can submit the actual development
+file and its local Lean import closure to the authenticated verifier:
+
+```bash
+qatlib-lsp remote-check QatlibDev/Papers/Example/Result.lean --project .
+```
+
+The client reads live `/healthz` and the exact Qatlib lock in
+`lake-manifest.json`. A first-parent revision that only changes non-Lean
+inputs can explicitly resolve through `/api/verifier/revisions/{rev}` to the
+active mathematical snapshot. Other mismatches are rejected before submission.
+Then it submits the fixed UTF-8 files.
+It uses the existing QAtlas CLI PAT only for the default QAtlas verifier;
+a different operator-owned origin requires explicit `QATLIB_VERIFIER_PAT`.
+The receipt contains the job ID, requested and effective revision, source-group and per-file
+SHA-256, execution image, diagnostics and independent axiom audit. Auth
+failure, mismatched lock, missing local import, a timeout, or an absent actual
+audit is not a pass. Inspect a timed-out job rather than repeatedly submitting
+it; the request key is idempotent unless `--fresh` is explicitly requested.
+
+Local `qatlib-lsp check` remains the persistent fast diagnostic loop. The
+remote queue performs an independent build and audit, not a local LSP
+session, and does not replace the project's integration or release CI.

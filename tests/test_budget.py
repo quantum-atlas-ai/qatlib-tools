@@ -184,6 +184,31 @@ def test_elan_native_revision_mapping_counts_as_warm_before_materialization(proj
     assert report["warm_modules"] == 2
 
 
+def test_verified_native_archive_receipt_prevents_false_cold_locked_dependency(project, tmp_path):
+    from qatlib_env import native_revision, prepare
+    dependency=project/".lake/packages/Dependency";dependency.mkdir(parents=True)
+    write(dependency,"lakefile.toml",'name="Dependency"\n[[lean_lib]]\nname="Dependency"\n')
+    write(dependency,"Dependency/Basic.lean","def provider := 1\n")
+    git(dependency,"init","-q");commit(dependency)
+    revision=git(dependency,"rev-parse","HEAD")
+    write(project,"lake-manifest.json",json.dumps({"packages":[{"name":"Dependency","rev":revision,"type":"git"}]}))
+    write(project,"Consumer/Leaf.lean","import Dependency.Basic\ndef leaf := provider\n")
+    commit(project);outputs(project)
+    cache=tmp_path/"native-verified";dep_hash="1"*16;archive="2"*16+".ltar"
+    write(cache,"artifacts/"+archive,"native archive fixture")
+    output=write(cache,"outputs/Dependency/"+dep_hash+".json",json.dumps({"data":archive}))
+    manifest=write(tmp_path,"exact.jsonl",json.dumps("2026-03-17")+"\n"+json.dumps([dep_hash,archive])+"\n")
+    toolchain=(project/"lean-toolchain").read_text().strip()
+    assert native_revision.record(cache,"Dependency",revision,toolchain,manifest)
+    env={**os.environ,"LAKE_CACHE_DIR":str(cache)}
+    assert budget.estimate(project,["Consumer.Leaf"],env=env)["cold_or_rebuild_modules"]==0
+    assert prepare.cold_modules(project,env)==0
+    # A missing registered mapping must never erase a real cold dependency.
+    output.unlink()
+    assert budget.estimate(project,["Consumer.Leaf"],env=env)["cold_or_rebuild_modules"]>=1
+    assert prepare.cold_modules(project,env)>=1
+
+
 @pytest.mark.parametrize("document", [
     'repository="mirror/library"\nlocal_pool_mib=8192\n[resources]\ndefault_jobs=1\ndefault_memory_mib=4096\nlean_threads=2\n[budget]\nmax_cold_modules=7\nmax_reverse_modules=8\nrequire_explicit_local_heavy=true\n',
     '[tool.qatlib-env]\nrepository="mirror/library"\nlocal_pool_mib=8192\ndefault_jobs=1\ndefault_memory_mib=4096\nlean_threads=2\n[tool.qatlib-env.budget]\nmax_cold_modules=7\nmax_reverse_modules=8\nrequire_explicit_local_heavy=true\n',

@@ -228,3 +228,25 @@ lint = [["python", "-B", "-m", "my_project.check_metadata"]]
 ```
 
 审计命令是 argv，不经过 shell；`{modules}` 扩展为本次选择的模块。没有 Lake `testDriver` 不再默认执行 `lake test`，但声明 audit 后必须通过它，失败立即阻塞。现有真实 testDriver 仍运行；若显式 `test=false` 关闭它，须声明独立 audit。无测试驱动或 audit 的普通项目仅得到 build 检查，不声称内核已审计且不能发布受信任缓存。`[ci].lint` 是项目提供的检查入口；历史 metadata adapter 仅可显式配置，不自动发现，也不把具体 Paper schema 或评级放进工具。配置只能来自项目文件，不能由本机/runner 覆盖。
+
+### 已部署的远程验收（与本地 LSP 区分）
+
+对于锁定公开 Qatlib 的 Dev 仓库，可以用如下命令将正在开发的文件
+及其实际本地 Lean import 闭包发送至已有认证的远程 verifier：
+
+```bash
+qatlib-lsp remote-check QatlibDev/Papers/Example/Result.lean --project .
+```
+
+客户端先读取线上 `/healthz`，再核验 `lake-manifest.json` 的 Qatlib 精确
+commit。若请求版本是已验证数学快照之后仅有非 Lean 输入变化的 first-parent
+版本，`/api/verifier/revisions/{rev}` 会明确提供实际有效的数学 revision；
+其它失配拒绝提交。随后提交固定 UTF-8 文件组。仅向默认的 QAtlas verifier
+使用已有 `qatlas auth token` 登录态；其他自主管理的服务地址必须显式提供
+`QATLIB_VERIFIER_PAT`。回执给出 job ID、请求 revision、实际验证 revision、文件组与各文件
+SHA-256、执行镜像、诊断及独立公理审计结果。认证失败、锁失配、缺失本地
+import、超时或缺乏真实审计均不得当作通过。超时后不要重复提交同一 job；
+Client 以固定输入生成幂等 key，`--fresh` 只用于明确要求重验的场合。
+
+本地 `qatlib-lsp check` 仍为持久 LSP 快速反馈；远程队列是独立的实际构建与
+审计，不是本地 LSP 会话，也不替代项目整合、公开晋升或最终 CI 门禁。
