@@ -2,6 +2,103 @@
 
 Lean's trustworthiness rests on a strict architectural separation between *proof search* and *kernel checking*: tactics, metaprograms, and AI search loops are free to explore and misfire, because the kernel ultimately checks only the submitted declaration and proof term against the typing judgment `Γ ⊢ p : P`. Yet a green build is only part of engineering acceptance—reviewers must also verify that the type `P` faithfully captures the intended mathematical statement, and account for every axiom, precompiled artifact, and checker binary in the trusted computing base.
 
+<a id="remote-verifier"></a>
+## Remote Lean verifier: build and axiom audit on a pinned snapshot
+
+[Qatlib Lean Verification](https://lean-lsp.qatlas.chenzhaoyun.com) accepts one or more Lean source files, builds them against an immutable public Qatlib snapshot on the server, and independently checks their transitive axiom closure. The server uses `lake build --wfail` and rejects Lean compilation warnings. It is a remote verification queue, not the editor's interactive LSP session; keep using `qatlib-lsp check` for immediate local diagnostics. A remote `passed` result does not replace final repository CI, verification of the complete dependency combination, or review of fidelity to the original mathematical statement.
+
+### Recommended CLI (v0.6.0 or later)
+
+From the pinned workspace, use:
+
+```bash
+qatlib-lsp remote-check QatlibDev/Papers/Example/Result.lean --project . --timeout 360
+```
+
+The client collects the actual local import closure, resolves the requested revision through the service, and returns the job ID, requested/effective revision, source digest, per-file SHA-256, execution image and diagnostics. It authenticates with the existing QAtlas CLI login only on the default verifier origin; other authorized origins require explicit `QATLIB_VERIFIER_PAT`. Exit 0 denotes a successful build and axiom audit; 1 denotes rejected source; 2 denotes unavailability. Use `--fresh` only when deliberately requesting a new verification.
+
+### Revision and authentication
+
+For direct API access, keep the exact Qatlib `rev` from the lock. The service may explicitly resolve a Public main first-parent revision to its nearest supported mathematical ancestor only when every intervening revision leaves Lean sources, Lake configuration, toolchain and dependencies unchanged. Any break or unknown history is unsupported. Do not alter the project lock, silently substitute an older revision, or report a result for a different source group. The live service refreshes the validated mapping periodically.
+
+```bash
+set -euo pipefail
+BASE=https://lean-lsp.qatlas.chenzhaoyun.com
+PROJECT="$PWD"
+REV="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(next(p["rev"] for p in m["packages"] if p["name"] == "Qatlib"))' "$PROJECT/lake-manifest.json")"
+HEALTH="$(curl -fsS "$BASE/healthz")"
+ACTIVE="$(jq -r .revision <<<"$HEALTH")"
+RESOLUTION="$(curl -fsS "$BASE/api/verifier/revisions/$REV")"
+jq -e --arg req "$REV" --arg active "$ACTIVE" '
+  .supported == true and .requested_revision == $req and
+  .effective_revision == $active and .active_revision == $active
+' <<<"$RESOLUTION"
+```
+
+Authentication requires a QAtlas PAT authorized for the verifier. Read it from the existing CLI login; never put the PAT in source code, request JSON, command tracing or logs:
+
+```bash
+PAT="$(qatlas auth token --server-url https://qatlas.chenzhaoyun.com)"
+```
+
+### Submit a minimal module and inspect the terminal state
+
+This example creates source and request files in a separate temporary directory rather than the target repository. A request contains `key`, `revision` and `files`; each `files` key is a relative module path and each value is the complete UTF-8 source.
+
+```bash
+SCRATCH="$(mktemp -d)"
+cd "$SCRATCH"
+cat > Result.lean <<'LEAN'
+module
+public import Qatlib.Foundations.DiscreteSteps.AdditiveBudget.AdditiveBudget
+
+@[expose] public section
+
+theorem demo : True := by trivial
+LEAN
+
+jq -n --arg revision "$REV" --arg key "demo-$(date +%s)-$$" \
+  --rawfile src Result.lean \
+  '{key:$key,revision:$revision,files:{"Demo/Result.lean":$src}}' > request.json
+
+JOB="$(curl -fsS -X POST "$BASE/api/verifier/jobs" \
+  -H "Authorization: Bearer $PAT" \
+  -H 'Content-Type: application/json' \
+  --data-binary @request.json | jq -r .id)"
+```
+
+A successful submission returns HTTP 202 and a job ID. Poll your own job. Only terminal `passed` with an actual `AXIOM_AUDIT_OK` diagnostic counts as success:
+
+```bash
+for _ in {1..120}; do
+  RESPONSE="$(curl -fsS "$BASE/api/verifier/jobs/$JOB" \
+    -H "Authorization: Bearer $PAT")"
+  STATE="$(jq -r '.state // .status // "error"' <<<"$RESPONSE")"
+  if test "$STATE" = passed; then
+    jq . <<<"$RESPONSE"
+    jq -e --arg req "$REV" --arg effective "$ACTIVE" '
+      .requested_revision == $req and .effective_revision == $effective and
+      (.result.diagnostic | contains("AXIOM_AUDIT_OK"))
+    ' <<<"$RESPONSE"
+    break
+  elif test "$STATE" = failed || test "$STATE" = error; then
+    jq . <<<"$RESPONSE"
+    exit 1
+  fi
+  sleep 5
+done
+test "$STATE" = passed
+```
+
+`queued` and `running` are not passes. `failed` means Lean or the axiom audit failed; inspect and fix the diagnostics. `error` is an environment or execution failure, not a mathematical conclusion. Timeouts, access rejection and revision mismatches must never be recorded as successful verification.
+
+### Multiple files, idempotency and resource boundaries
+
+- Include unpublished local modules and their uninstalled local import dependencies in `files`, keeping paths consistent with imports. Installed public Qatlib modules come from the snapshot: do not upload or shadow them, and never place credentials in source files.
+- For one identity, retrying the same request key, revision and file set is idempotent. Use a new key after changing any file so that an old job cannot be mistaken for the new source.
+- The total source size is approximately 1 MiB per request, with independent memory, CPU and time limits per job. Use it for small complete closures and critical consumers, not as a substitute for a full-repository build.
+- Record the job ID, actual `revision`, source `digest`, terminal state and audit output in the receipt. Mathematical snapshot updates and webpage documentation updates are separate processes; always trust `/healthz` and the job's actual returned revision.
+
 ## Five Common Skepticisms and Verification Boundaries
 
 Debates around large formalization efforts and AI-generated proofs often blur what the Lean kernel enforces automatically with what specification review must establish separately. The table below maps five recurring concerns onto Lean's underlying mechanics, concrete engineering gates, and the exact scope of each guarantee:
@@ -147,29 +244,3 @@ lint = [["python", "-B", "-m", "my_project.check_metadata"]]
 ```
 
 Commands are argv, not shell text. `{modules}` expands to the selected modules. Without a Lake `testDriver`, no implicit `lake test` is run; a declared audit must succeed. An existing test driver still runs unless deliberately replaced by an independent audit with `test=false`. A project declaring neither gets a build check, not a kernel-audit claim, and cannot publish trusted cache mappings. The project supplies `[ci].lint` checks. A legacy metadata adapter must be explicitly configured; Paper schemas and coverage ratings do not belong in this package. Machine or runner configuration cannot override the project contract.
-
-### Deployed remote verifier (distinct from local LSP)
-
-A Dev workspace locked to public Qatlib can submit the actual development
-file and its local Lean import closure to the authenticated verifier:
-
-```bash
-qatlib-lsp remote-check QatlibDev/Papers/Example/Result.lean --project .
-```
-
-The client reads live `/healthz` and the exact Qatlib lock in
-`lake-manifest.json`. A first-parent revision that only changes non-Lean
-inputs can explicitly resolve through `/api/verifier/revisions/{rev}` to the
-active mathematical snapshot. Other mismatches are rejected before submission.
-Then it submits the fixed UTF-8 files.
-It uses the existing QAtlas CLI PAT only for the default QAtlas verifier;
-a different operator-owned origin requires explicit `QATLIB_VERIFIER_PAT`.
-The receipt contains the job ID, requested and effective revision, source-group and per-file
-SHA-256, execution image, diagnostics and independent axiom audit. Auth
-failure, mismatched lock, missing local import, a timeout, or an absent actual
-audit is not a pass. Inspect a timed-out job rather than repeatedly submitting
-it; the request key is idempotent unless `--fresh` is explicitly requested.
-
-Local `qatlib-lsp check` remains the persistent fast diagnostic loop. The
-remote queue performs an independent build and audit, not a local LSP
-session, and does not replace the project's integration or release CI.

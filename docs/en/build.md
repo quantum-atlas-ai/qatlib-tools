@@ -71,7 +71,7 @@ to inspect it and `qatlib-lsp stop` to release its lease immediately.
 Use the usual `qatlib-env check` for the import, lint, build, and kernel audit
 gate. On Windows, use the single-file Lake command above.
 
-The independent `qatlib_lsp` Python package owns the Lean session, daemon, and protocol. The old `qatlib-env server` and `server-check` commands reuse the same worktree daemon and shared resource pool. Lake projects launch through native `lake serve` to retain Lake’s file setup and dependency handling.
+The independent `qatlib_lsp` Python package owns the Lean session, daemon, and protocol. The old `qatlib-env server` and `server-check` commands reuse the same worktree daemon and shared resource pool. Lake projects launch through native `lake serve` to retain Lake’s file setup and dependency handling. For a remote build and axiom audit on a pinned public Qatlib snapshot, see the [remote verifier](verification.md#remote-verifier); this is independent of the local editing diagnostics above.
 
 <a id="cache-flags"></a>
 
