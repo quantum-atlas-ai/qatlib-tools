@@ -5,11 +5,21 @@ Lean 的可靠性建立在“证明搜索”与“内核验算”彻底解耦之
 <a id="remote-verifier"></a>
 ## 远程 Lean verifier：固定快照构建与公理审计
 
-[Qatlib Lean Verification](https://lean-lsp.qatlas.chenzhaoyun.com) 接收一个或一组 Lean 源文件，在服务器的不可变公开 Qatlib 快照上编译，并独立检查传递公理闭包。它是远程验收队列，不是编辑器里的即时 LSP 会话；本地即时诊断仍使用 `qatlib-lsp check`。远程 `passed` 也不替代最终仓库 CI、完整依赖组合验证或原命题忠实度审阅。
+[Qatlib Lean Verification](https://lean-lsp.qatlas.chenzhaoyun.com) 接收一个或一组 Lean 源文件，在服务器的不可变公开 Qatlib 快照上编译，并独立检查传递公理闭包。服务用 `lake build --wfail`，Lean 编译警告按失败处理。它是远程验收队列，不是编辑器里的即时 LSP 会话；本地即时诊断仍使用 `qatlib-lsp check`。远程 `passed` 也不替代最终仓库 CI、完整依赖组合验证或原命题忠实度审阅。
+
+### 推荐 CLI（v0.6.0 或更高版本）
+
+在锁定依赖的工作树运行：
+
+```bash
+qatlib-lsp remote-check QatlibDev/Papers/Example/Result.lean --project . --timeout 360
+```
+
+客户端自动收集实际本地 import 闭包、查询服务支持的版本，返回 job ID、请求和实际 revision、源摘要、各文件 SHA-256、执行镜像与诊断。仅默认 verifier 复用已有 QAtlas CLI 登录；其他已授权服务地址须显式设置 `QATLIB_VERIFIER_PAT`。退出 0 表示编译与公理审计通过，1 表示源代码未通过，2 表示服务不可用。只有明确需要重新验证才使用 `--fresh`。
 
 ### 版本与认证
 
-在目标 Lean 仓库根目录读取本地 `lake-manifest.json` 的 Qatlib `rev`，再与服务的活动 revision 比较。两者不一致时停止，不提交任务，也不把旧快照的绿色结果当作当前锁的验证。
+直接调用 API 时，保持依赖锁中的精确 Qatlib `rev`。若 Public main 第一个父提交链上每次变更都未改动 Lean 源码、Lake 配置、工具链和依赖锁，服务可以向前回溯到最近受支持的等价数学版本；遇到实际数学变更或未知历史则拒绝。不要更改工程锁、偷偷替换 revision 或把其他源组的结果当作本次验证。线上服务定期刷新可信映射。
 
 ```bash
 set -euo pipefail
@@ -18,8 +28,11 @@ PROJECT="$PWD"
 REV="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(next(p["rev"] for p in m["packages"] if p["name"] == "Qatlib"))' "$PROJECT/lake-manifest.json")"
 HEALTH="$(curl -fsS "$BASE/healthz")"
 ACTIVE="$(jq -r .revision <<<"$HEALTH")"
-printf '%s\n' "$HEALTH"
-test "$ACTIVE" = "$REV"
+RESOLUTION="$(curl -fsS "$BASE/api/verifier/revisions/$REV")"
+jq -e --arg req "$REV" --arg active "$ACTIVE" '
+  .supported == true and .requested_revision == $req and
+  .effective_revision == $active and .active_revision == $active
+' <<<"$RESOLUTION"
 ```
 
 认证使用已获 verifier 授权的 QAtlas PAT。只从现有 CLI 登录中读取，不把 PAT 写入源码、请求 JSON、命令回显或日志：
@@ -63,7 +76,10 @@ for _ in {1..120}; do
   STATE="$(jq -r '.state // .status // "error"' <<<"$RESPONSE")"
   if test "$STATE" = passed; then
     jq . <<<"$RESPONSE"
-    jq -e '.result.diagnostic | contains("AXIOM_AUDIT_OK")' <<<"$RESPONSE"
+    jq -e --arg req "$REV" --arg effective "$ACTIVE" '
+      .requested_revision == $req and .effective_revision == $effective and
+      (.result.diagnostic | contains("AXIOM_AUDIT_OK"))
+    ' <<<"$RESPONSE"
     break
   elif test "$STATE" = failed || test "$STATE" = error; then
     jq . <<<"$RESPONSE"
@@ -81,7 +97,7 @@ test "$STATE" = passed
 - 在 `files` 中同时提供本仓未公开模块及其尚未安装的本地 import 依赖，路径与 import 保持一致。已安装的公开 Qatlib 模块由快照提供，不要上传或覆盖它们，也不要在源码中携带任何凭据。
 - 同一身份下，相同 request key、revision 和文件组的重试是幂等的；文件组改变后必须使用新的 key，避免误读旧任务。
 - 请求源码总量约 1 MiB，每个任务有独立内存、CPU 和时间限制。它适合小型完整闭包与关键消费者，不适合冒充整仓全量构建。
-- 保存回执时记录 job ID、实际 `revision`、源码 `digest`、终态和审计输出。固定数学快照更新与网页说明更新是独立过程，始终以 `/healthz` 和任务返回的实际 revision 为准。
+- 保存回执时记录 job ID、`requested_revision`、`effective_revision`、源码摘要、执行镜像、终态和真实审计输出。固定数学快照更新与网页说明更新是独立过程，始终以 `/healthz` 和任务返回的实际 revision 为准。
 
 ## 五类常见质疑与验证边界
 
@@ -228,25 +244,3 @@ lint = [["python", "-B", "-m", "my_project.check_metadata"]]
 ```
 
 审计命令是 argv，不经过 shell；`{modules}` 扩展为本次选择的模块。没有 Lake `testDriver` 不再默认执行 `lake test`，但声明 audit 后必须通过它，失败立即阻塞。现有真实 testDriver 仍运行；若显式 `test=false` 关闭它，须声明独立 audit。无测试驱动或 audit 的普通项目仅得到 build 检查，不声称内核已审计且不能发布受信任缓存。`[ci].lint` 是项目提供的检查入口；历史 metadata adapter 仅可显式配置，不自动发现，也不把具体 Paper schema 或评级放进工具。配置只能来自项目文件，不能由本机/runner 覆盖。
-
-### 已部署的远程验收（与本地 LSP 区分）
-
-对于锁定公开 Qatlib 的 Dev 仓库，可以用如下命令将正在开发的文件
-及其实际本地 Lean import 闭包发送至已有认证的远程 verifier：
-
-```bash
-qatlib-lsp remote-check QatlibDev/Papers/Example/Result.lean --project .
-```
-
-客户端先读取线上 `/healthz`，再核验 `lake-manifest.json` 的 Qatlib 精确
-commit。若请求版本是已验证数学快照之后仅有非 Lean 输入变化的 first-parent
-版本，`/api/verifier/revisions/{rev}` 会明确提供实际有效的数学 revision；
-其它失配拒绝提交。随后提交固定 UTF-8 文件组。仅向默认的 QAtlas verifier
-使用已有 `qatlas auth token` 登录态；其他自主管理的服务地址必须显式提供
-`QATLIB_VERIFIER_PAT`。回执给出 job ID、请求 revision、实际验证 revision、文件组与各文件
-SHA-256、执行镜像、诊断及独立公理审计结果。认证失败、锁失配、缺失本地
-import、超时或缺乏真实审计均不得当作通过。超时后不要重复提交同一 job；
-Client 以固定输入生成幂等 key，`--fresh` 只用于明确要求重验的场合。
-
-本地 `qatlib-lsp check` 仍为持久 LSP 快速反馈；远程队列是独立的实际构建与
-审计，不是本地 LSP 会话，也不替代项目整合、公开晋升或最终 CI 门禁。
