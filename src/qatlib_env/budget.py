@@ -119,7 +119,8 @@ def _cache_has_complete_mapping(mapping: Path, cache: Path) -> bool:
         return False
 
 
-def package_cache_warm(project: Path, package_root: Path, env: Mapping[str, str]) -> bool:
+def package_cache_warm(project: Path, package_root: Path, env: Mapping[str, str],
+                       *, expected_modules: int | None = None) -> bool:
     """Return whether a locked dependency has a complete native cache hit.
 
     Revision manifests are preferred because they bind the artifacts to the
@@ -138,7 +139,7 @@ def package_cache_warm(project: Path, package_root: Path, env: Mapping[str, str]
     entry = next((item for item in manifest.get("packages", [])
                   if isinstance(item, dict) and str(item.get("name", "")).strip("«»") == name), None)
     revision = str(entry.get("rev", "")) if entry else ""
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or git(package_root, "rev-parse", "HEAD") != revision:
         return False
     if git(package_root, "status", "--porcelain=v1", "--untracked-files=all", "--",
            "*.lean", "lakefile.toml", "lakefile.lean", "lean-toolchain"):
@@ -149,7 +150,11 @@ def package_cache_warm(project: Path, package_root: Path, env: Mapping[str, str]
     except (TypeError, ValueError):
         return False
     mapped = {str(key).strip("«»") for key in urls} if isinstance(urls, dict) else set()
+    from .native_revision import is_complete
+    toolchain = (project / "lean-toolchain").read_text().strip() if (project / "lean-toolchain").is_file() else ""
     for cache in _cache_roots(project, env):
+        if toolchain and is_complete(cache, name, revision, toolchain, expected_modules):
+            return True
         exact = cache / "revisions" / name / (revision + ".jsonl")
         if exact.is_file() and _cache_has_complete_mapping(exact, cache):
             return True
@@ -213,9 +218,12 @@ class SourceGraph:
                 conf = self._toml(base / "lakefile.toml")
                 self.add_package(base, name, conf)
         self.add_toolchain()
-        for package_root in {module.root for module in self.modules.values()
-                             if module.package != "project" and not module.toolchain}:
-            if package_cache_warm(self.project, package_root, self.env):
+        package_counts: dict[Path, int] = defaultdict(int)
+        for module in self.modules.values():
+            if module.package != "project" and not module.toolchain:
+                package_counts[module.root] += 1
+        for package_root, expected in package_counts.items():
+            if package_cache_warm(self.project, package_root, self.env, expected_modules=expected):
                 self.cache_warm_packages.add(package_root.resolve())
 
     @staticmethod
