@@ -214,6 +214,8 @@ class Inventory:
 
 def _normalized_text(text: str, root: str, normalized_root: str) -> str:
     """Replace identifier roots, never string/character values or prose."""
+    if root == normalized_root:
+        return text
     masked = mask_comments(text, preserve_escaped_identifiers=True)
     pattern = re.compile(rf'(?<!{LEAN_ID_REST}){re.escape(root)}(?!{LEAN_ID_REST})')
     pieces, previous = [], 0

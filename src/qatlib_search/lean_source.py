@@ -17,11 +17,13 @@ LEAN_ID_FIRST = '[A-Za-z_' + _LEAN_LETTER_LIKE + ']'
 LEAN_ID_REST = ("[A-Za-z_0-9'!?" + _LEAN_LETTER_LIKE
                 + r"\u2080-\u2089\u2090-\u209c\u1d62-\u1d6a\u2c7c]")
 
-_LITERAL_BOUNDARY = '(?<!' + LEAN_ID_REST[:-1] + '.»∑∏])'
+_LITERAL_PREDECESSOR = LEAN_ID_REST[:-1] + '.»∑∏]'
 
+# Match the opening character before checking the boundary, since most
+# characters in a proof cannot start a literal.
 COMMENT_OR_STRING = re.compile(
-    r'/-|--|' + _LITERAL_BOUNDARY + r'r#*"|"|«|'
-    + _LITERAL_BOUNDARY + r"'(?:[^'\\]|\\(?:[\\\"'rnt]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}))'")
+    rf'/-|--|r(?<!{_LITERAL_PREDECESSOR}r)#*"|"|«|'
+    rf"'(?<!{_LITERAL_PREDECESSOR}')(?:[^'\\]|\\(?:[\\\"'rnt]|x[0-9a-fA-F]{{2}}|u[0-9a-fA-F]{{4}}))'")
 
 BLOCK_DELIMITER = re.compile(r'/-|-/')
 
