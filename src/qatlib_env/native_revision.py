@@ -45,6 +45,11 @@ def _rows(raw: bytes):
     return sorted(rows)
 
 
+def _safe_directory(path: Path) -> bool:
+    from .workspace import redirected_directory
+    return not redirected_directory(path) and path.is_dir()
+
+
 def record(cache: Path, package: str, revision: str, toolchain: str, manifest: Path) -> bool:
     """Retain exact native mapping after successful verified restoration."""
     try:
@@ -54,18 +59,27 @@ def record(cache: Path, package: str, revision: str, toolchain: str, manifest: P
     if rows is None:
         return False  # historic per-file descriptors are not native archives
     dest = _path(cache, package, revision)
-    dest.parent.mkdir(parents=True, exist_ok=True)
     payload = {"format": 1, "package": package, "revision": revision,
                "toolchain": toolchain, "rows": rows, "rows_sha256": _digest(rows)}
-    with tempfile.NamedTemporaryFile(dir=dest.parent, mode="w", encoding="utf-8", delete=False) as stream:
-        temp = Path(stream.name)
-        json.dump(payload, stream, separators=(",", ":"))
-        stream.write("\n")
+    temp = None
     try:
+        # A heuristic receipt must not write through an unexpected junction
+        # or symlink, nor turn a valid cache restore into a new hard gate.
+        for directory in (dest.parent.parent, dest.parent):
+            directory.mkdir(exist_ok=True)
+            if not _safe_directory(directory):
+                return False
+        with tempfile.NamedTemporaryFile(dir=dest.parent, mode="w", encoding="utf-8", delete=False) as stream:
+            temp = Path(stream.name)
+            json.dump(payload, stream, separators=(",", ":"))
+            stream.write("\n")
         os.replace(temp, dest)
+        return True
+    except OSError:
+        return False
     finally:
-        temp.unlink(missing_ok=True)
-    return True
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def _regular_nonempty(path: Path) -> bool:
@@ -78,7 +92,7 @@ def is_complete(cache: Path, package: str, revision: str, toolchain: str,
         return False
     try:
         p = _path(cache, package, revision)
-        if not _regular_nonempty(p):
+        if not _safe_directory(p.parent.parent) or not _safe_directory(p.parent) or not _regular_nonempty(p):
             return False
         data = json.loads(p.read_text())
         rows = data["rows"]
