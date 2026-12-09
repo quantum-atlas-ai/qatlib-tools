@@ -1,3 +1,8 @@
+## v0.5.0 (2026-12-09)
+
+- Extract the persistent Lean language-service lifecycle and diagnostics into the independent `qatlib_lsp` package and `qatlib-lsp` CLI.
+- Retain the existing `qatlib-env server` and `qatlib-env check --server` compatibility routes with a bumped, isolated daemon protocol.
+
 ## v0.4.1 (2026-12-08)
 
 - Accept the exact Git-pinned Metadata v4 bibliography projection in offline proof retrieval; reject arbitrary symlinks, mismatched Public locks and modified Metadata files.
