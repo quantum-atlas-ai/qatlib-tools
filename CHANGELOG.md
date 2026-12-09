@@ -1,3 +1,7 @@
+## v0.6.1 (2026-12-09)
+
+- Reduce repeated Lean source scanning during duplicate declaration checks while preserving declaration and module comparisons.
+
 ## v0.6.0 (2026-12-09)
 
 - Add the authenticated `qatlib-lsp remote-check` client for exact development source groups, including local import closure, source digest, and actual axiom-audit evidence.
