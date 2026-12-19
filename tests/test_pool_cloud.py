@@ -81,6 +81,7 @@ class PoolCloudTests(unittest.TestCase):
             self.assertEqual(pool_module._identity(4242), "Wed Jan  1 00:00:00 2026")
 
     def test_backend_command_and_run_use_darwin_taskpolicy(self):
+        from tests._toolchain_fixture import toolchain_env
         with tempfile.TemporaryDirectory() as directory, \
              patch('qatlib_env.budget.admit', return_value={'reasons': []}), \
              patch.object(workspace, '_pool_scope', return_value=nullcontext()), \
@@ -88,11 +89,13 @@ class PoolCloudTests(unittest.TestCase):
              patch.object(workspace.sys, "platform", "darwin"), \
              patch("qatlib_env.backends.macos.macos_limits", return_value=["taskpolicy", "--", "lake", "build"]) as limits, \
              patch.object(workspace.supervisor, "run", return_value=__import__("subprocess").CompletedProcess(["lake", "build"], 0, stdout="")) as supervised:
-            workspace.run(["lake", "build"], cwd=directory, env={}, capture=True)
+            workspace.run(["lake", "build"], cwd=directory,
+                          env=toolchain_env(Path(directory), Path(directory) / "elan"), capture=True)
             limits.assert_called_once()
             self.assertEqual(supervised.call_args.args[0][:2], ["taskpolicy", "--"])
 
     def test_backend_command_and_run_attach_windows_job_object(self):
+        from tests._toolchain_fixture import toolchain_env
         jobs = []
         class FakeJob:
             def __init__(self, name): self.name = name; jobs.append(self)
@@ -109,7 +112,8 @@ class PoolCloudTests(unittest.TestCase):
              patch.object(workspace.sys, "platform", "win32"), \
              patch("qatlib_env.backends.windows.JobObject", FakeJob), \
              patch.object(workspace.supervisor, "run", side_effect=supervise):
-            workspace.run(["lake", "build"], cwd=directory, env={}, capture=True)
+            workspace.run(["lake", "build"], cwd=directory,
+                          env=toolchain_env(Path(directory), Path(directory) / "elan"), capture=True)
         self.assertEqual(len(jobs), 1)
         self.assertGreaterEqual(jobs[0].configuration["memory_bytes"], 2048 * 1024 * 1024)
         self.assertEqual(jobs[0].attached, 4242)

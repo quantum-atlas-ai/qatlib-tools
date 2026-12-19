@@ -59,11 +59,12 @@ class PublicHygieneTest(unittest.TestCase):
                 path = Path(directory) / name
                 if name == ".git" or path.is_symlink() or not path.is_file():
                     continue
+                relative = path.relative_to(ROOT).as_posix()
                 try:
                     content = path.read_text(encoding="utf-8")
                 except UnicodeDecodeError:
-                    continue
-                offenders.extend(f"{path.relative_to(ROOT)} matches {rule}"
-                                 for rule, pattern in patterns if pattern.search(content))
+                    content = ""
+                offenders.extend(f"{relative} matches {rule}" for rule, pattern in patterns
+                                 if pattern.search(relative) or pattern.search(content))
         self.assertEqual([], offenders)
 

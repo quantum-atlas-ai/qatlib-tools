@@ -2,14 +2,18 @@
 import tests._bootstrap as _bootstrap  # noqa: F401
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[3] / "src/qatlib_env/setup_runner.sh"
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPT = ROOT / "src/qatlib/env/setup_runner.sh"
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Debian runner setup uses Linux systemd and Debian commands")
 class SetupRunnerPrerequisiteTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -147,9 +151,11 @@ case "${!#}" in */tmp/qatlas-python-install.*) exit 97;; esac
 exit 0
 ''')
         (self.bin / "mktemp").symlink_to("/usr/bin/mktemp")
+        (self.bin / "find").symlink_to("/usr/bin/find")
         (self.bin / "cp").symlink_to("/bin/cp")
         (self.bin / "chmod").symlink_to("/usr/bin/chmod")
         self.stub("chown", "exit 0")
+        self.stub("python3", f'exec {shlex.quote(sys.executable)} "$@"')
         # A prior setup used this fixed staging directory for separate packages.
         # A new init must not ship stale child distribution metadata or modules.
         stale = self.root / "lanes/dev/tmp/qatlas-python-install/qatlib_env/pyproject.toml"
@@ -163,12 +169,11 @@ exit 0
         self.assertIn("MemoryMax=95%", host_slice)
         self.assertTrue((source / "pyproject.toml").is_file())
         self.assertEqual(stale.read_text(), "old child distribution\n")
-        for package in ("qatlib_env", "qatlib_forge", "qatlib_search"):
+        for package in ("qatlib", "qatlib_env", "qatlib_forge", "qatlib_search"):
             self.assertTrue((source / "src" / package / "__init__.py").is_file(), package)
             self.assertFalse((source / "src" / package / "pyproject.toml").exists(), package)
-        self.assertEqual((source / "README.md").read_bytes(), (SCRIPT.parents[2] / "README.md").read_bytes())
-        for resource in ("qatlib_env/setup_runner.sh", "qatlib_search/retrieve.py",
-                         "qatlib_search/lean_source.py"):
-            self.assertEqual((source / "src" / resource).read_bytes(),
-                             (SCRIPT.parent.parent / resource).read_bytes())
+        for resource in ("README.md", "PYPI.md", "docs/en/runner.md", "skills/qatlib/SKILL.md",
+                         "src/qatlib/env/setup_runner.sh", "src/qatlib/retrieve/index.py",
+                         "src/qatlib/lean/source.py", "src/qatlib_env/setup_runner.sh"):
+            self.assertEqual((source / resource).read_bytes(), (ROOT / resource).read_bytes())
         self.assertIn("--no-deps --no-build-isolation " + str(source), calls[-1])

@@ -5,7 +5,6 @@ import tests._bootstrap as _bootstrap  # noqa: F401
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
@@ -15,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from qatlib_env import checkpoint, r2_cache
+from tests._toolchain_fixture import fixture_command, real_tools
 from tests._credential_fixture import environment as credential_env
 
 
@@ -22,7 +22,7 @@ class CacheTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
 
     def keyfile(self, name="private", key="file_access_12345:file_secret_6789012345"):
         directory = self.root / name
@@ -52,8 +52,9 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(r2_cache.resolve_write_key("ConsumerLib", env=env, key_file=explicit).startswith("file_"))
         env["LAKE_DEV_CACHE_KEY"] = "dev_access_12345:dev_secret_6789012345"
         self.assertTrue(r2_cache.resolve_write_key("ConsumerLib", env=env, key_file=explicit).startswith("dev_"))
-        self.assertEqual(stat.S_IMODE(explicit.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(explicit.parent.stat().st_mode), 0o700)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(explicit.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(explicit.parent.stat().st_mode), 0o700)
         self.assertEqual(r2_cache.resolve_write_key("ConsumerLib", env={"HOME": str(self.root)}), "")
 
     @unittest.skipIf(os.name == "nt", "POSIX credential modes")
@@ -97,7 +98,7 @@ for rel,data in {
  path=base/rel; path.parent.mkdir(parents=True,exist_ok=True); path.write_bytes(data)
 raise SystemExit(1)
 '''
-        result = subprocess.run([sys.executable, "-c", code], cwd=first, check=False)
+        result = subprocess.run([sys.executable, "-c", code], cwd=first, check=False, timeout=30)
         self.assertEqual(result.returncode, 1)
         receipt = checkpoint.capture(first, env)
         self.assertEqual(receipt["modules"], 1)
@@ -117,9 +118,10 @@ raise SystemExit(1)
         self.assertEqual(checkpoint.restore(second, env)["modules"], 0)
 
     def test_corrupt_checkpoint_and_unwritable_cache_are_explicit_errors(self):
+        from tests._toolchain_fixture import toolchain_env
         project = self.project()
         cache = self.root / "cache"
-        env = {"LAKE_CACHE_DIR": str(cache)}
+        env = {"LAKE_CACHE_DIR": str(cache), **toolchain_env(project, self.root / "elan")}
         identity = checkpoint.local_identity(project)
         (cache / "checkpoints").mkdir(parents=True)
         (cache / "checkpoints" / (identity + ".zip")).write_bytes(b"corrupt zip")
@@ -147,7 +149,7 @@ raise SystemExit(1)
 '''
         for index, name in enumerate(("Done", "Incomplete"), 1):
             start = time.time_ns()
-            result = subprocess.run([sys.executable, "-c", script, name], cwd=project, check=False)
+            result = subprocess.run([sys.executable, "-c", script, name], cwd=project, check=False, timeout=30)
             self.assertEqual(result.returncode, 1)
             receipt = checkpoint.capture(project, env, since_ns=start)
             self.assertEqual(receipt["new_modules"], 1)
@@ -180,7 +182,8 @@ raise SystemExit(1)
         (cache / "outputs").mkdir(parents=True)
         outside = self.root / "outside"
         outside.mkdir()
-        (cache / "outputs/ConsumerLib").symlink_to(outside, target_is_directory=True)
+        from tests._links import make_symlink
+        make_symlink(cache / "outputs/ConsumerLib", outside, directory=True)
         with self.assertRaisesRegex(prepare.CacheError, "namespace.*symlinked"):
             prepare._publish_native_mappings(staged, cache)
         self.assertFalse((outside / name).exists())
@@ -190,13 +193,12 @@ raise SystemExit(1)
         (second / "outputs/ConsumerLib").mkdir(parents=True)
         external = outside / "untouched.json"
         external.write_text('{"untouched":true}')
-        (second / "outputs/ConsumerLib" / name).symlink_to(external)
+        make_symlink(second / "outputs/ConsumerLib" / name, external)
         with self.assertRaisesRegex(prepare.CacheError, "not a regular file"):
             prepare._publish_native_mappings(staged, second)
         self.assertEqual(external.read_text(), '{"untouched":true}')
 
 
-@unittest.skipUnless(shutil.which("lake"), "installed Lake is needed for integration fixture")
 class LakeCacheIntegrationTests(unittest.TestCase):
     """An actual dependency-free Lean package exercises native traces and ltars."""
     def setUp(self):
@@ -207,7 +209,7 @@ class LakeCacheIntegrationTests(unittest.TestCase):
         self.addCleanup(admission.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.project = self.root / "repo"
         self.project.mkdir()
         self.env = {**os.environ, "LAKE_CACHE_DIR": str(self.root / "cache"),
@@ -219,14 +221,7 @@ class LakeCacheIntegrationTests(unittest.TestCase):
         self.env.pop("ELAN_TOOLCHAIN", None)
         for variable in {*r2_cache.KEY_VARIABLES.values(), "LAKE_CACHE_KEY", "QATLIB_R2_KEY_FILE"}:
             self.env.pop(variable, None)
-        toolchain = "leanprover/lean4:v4.35.0"
-        # Do not download a toolchain during tests. A missing locked installation
-        # is an explicit skip, not a network operation or simulated Lake test.
-        elan = Path(self.env.get("ELAN_HOME", str(Path.home() / ".elan")))
-        if not (elan / "toolchains" / toolchain.replace("/", "--").replace(":", "---") / "bin/lake").is_file():
-            self.skipTest("locked Lean toolchain is not installed locally")
-        self.env["ELAN_TOOLCHAIN"] = toolchain
-        (self.project / "lean-toolchain").write_text(toolchain + "\n")
+        _, self.env = real_tools(self.project, self.env)
         (self.project / "lakefile.toml").write_text('''name="ConsumerLib"
 enableArtifactCache=true
 platformIndependent=true
@@ -260,10 +255,10 @@ cache_bucket = "fixture-cache"
         self.command(["git", "-c", "user.name=Cache fixture", "-c", "user.email=fixture@localhost", "commit", "-qm", "fixture"])
 
     def command(self, args, check=True):
-        result = subprocess.run(args, cwd=self.project, env=self.env, text=True,
+        result = fixture_command(args, cwd=self.project, env=self.env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
         if check and result.returncode:
-            self.fail(f"fixture command {args} failed ({result.returncode}):\n{result.stdout}")
+            self.fail(f"fixture process failed (exit {result.returncode})")
         return result
 
     def test_real_lake_upload_validation_and_failed_build_checkpoint(self):
@@ -289,7 +284,7 @@ cache_bucket = "fixture-cache"
         (fresh / "ConsumerLib/Fail.lean").write_text("def fail : Nat := \"wrong\"\n")
         self.assertEqual(checkpoint.restore(fresh, self.env)["modules"], receipt["modules"])
         self.assertTrue((fresh / ".lake/build/lib/lean/ConsumerLib/Done.olean").is_file())
-        resumed = subprocess.run(["lake", "--no-build", "build", "+ConsumerLib.Done"],
+        resumed = fixture_command(["lake", "--no-build", "build", "+ConsumerLib.Done"],
                                  cwd=fresh, env=self.env, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, check=False)
         self.assertEqual(resumed.returncode, 0, resumed.stdout)
@@ -318,7 +313,7 @@ cache_bucket = "fixture-cache"
         self.command(["git", "clone", "--quiet", "--local", str(self.project), str(fresh)])
         module_root = str(Path(__file__).resolve().parents[2] / "src")
         process_env = {**self.env, "PYTHONPATH": module_root, "QATLIB_JOBS": "1"}
-        result = subprocess.run([sys.executable, "-B", "-m", "qatlib_env", "--project", str(fresh),
+        result = fixture_command([sys.executable, "-B", "-m", "qatlib_env", "--project", str(fresh),
                                  "run", "--", "lake", "--no-build", "lean", "ConsumerLib.lean"],
                                 cwd=fresh, env=process_env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, check=False)
@@ -328,7 +323,7 @@ cache_bucket = "fixture-cache"
         # --no-prepare must keep the same skip guarantee for build commands.
         command = [sys.executable, "-B", "-m", "qatlib_env", "--project", str(fresh),
                    "run", "--no-prepare", "--", "lake", "build", "+ConsumerLib.Done"]
-        result = subprocess.run(command, cwd=fresh, env=process_env,
+        result = fixture_command(command, cwd=fresh, env=process_env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse((fresh / ".lake/qatlas-prepare.json").exists())

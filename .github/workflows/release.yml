@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing annotated tag for the formal release
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency: release-${{ inputs.tag }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    outputs:
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+      manifest_sha256: ${{ steps.dist.outputs.manifest_sha256 }}
+      version: ${{ steps.dist.outputs.version }}
+      tag_object: ${{ steps.source.outputs.tag_object }}
+      source_sha: ${{ steps.source.outputs.source_sha }}
+    steps:
+      - name: Require public main dispatch and version tag
+        env:
+          IS_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+        run: |
+          test "$GITHUB_REPOSITORY" = quantum-atlas-ai/qatlib-tools
+          test "$IS_PRIVATE" = false
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$RELEASE_TAG" =~ ^v[0-9][0-9a-z.]{0,126}$ ]]
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify annotated tag, main ancestry, and exact CI result
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag_ref="refs/tags/$RELEASE_TAG"
+          test "$(git cat-file -t "$tag_ref")" = tag
+          tag_object=$(git rev-parse "$tag_ref^{tag}")
+          source_sha=$(git rev-parse "$tag_ref^{commit}")
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" |
+            jq -e --arg object "$tag_object" '.object.type == "tag" and .object.sha == $object'
+          git merge-base --is-ancestor "$source_sha" "$GITHUB_SHA"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$source_sha" -F per_page=1 |
+            jq -e --arg sha "$source_sha" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"'
+          bash scripts/check_native_ci.sh "$source_sha"
+          git checkout --detach "$source_sha"
+          echo "tag_object=$tag_object" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: false
+          python-version: '3.12'
+      - name: Build validated release distributions
+        id: dist
+        env:
+          TAG_OBJECT: ${{ steps.source.outputs.tag_object }}
+        run: bash scripts/build_release_dist.sh pypi --tag "$RELEASE_TAG"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: artifact
+        with:
+          name: release-dist-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-dist/
+          if-no-files-found: error
+      - name: Record artifact identity
+        env:
+          ARTIFACT_ID: ${{ steps.artifact.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.artifact.outputs.artifact-digest }}
+        run: printf 'Artifact ID `%s`, archive SHA-256 `%s`\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  github-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: release-dist
+      - name: Verify distribution checksums
+        working-directory: release-dist/packages
+        env:
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: |
+          printf '%s  ../SHA256SUMS.txt\n' "$MANIFEST_SHA256" | sha256sum --check
+          files=(*)
+          test "${#files[@]}" -eq 2
+          sha256sum --check ../SHA256SUMS.txt
+      - name: Verify tag again and create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_OBJECT: ${{ needs.build.outputs.tag_object }}
+          SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          status=$(curl --silent --show-error --retry 2 --output /dev/null --write-out '%{http_code}' \
+            "https://pypi.org/pypi/qatlib/$VERSION/json")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::Expected PyPI to return 404 for $VERSION, received $status. Check for an existing upload."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" |
+            jq -e --arg object "$TAG_OBJECT" '.object.type == "tag" and .object.sha == $object'
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --target "$SOURCE_SHA" --title "$RELEASE_TAG" --notes-file release-dist/release-notes.md \
+            release-dist/packages/*.whl release-dist/packages/*.tar.gz \
+            release-dist/SHA256SUMS.txt release-dist/provenance.json
+
+  publish:
+    needs: [build, github-release]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/qatlib/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: release-dist
+      - name: Verify distribution checksums
+        working-directory: release-dist/packages
+        env:
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: |
+          printf '%s  ../SHA256SUMS.txt\n' "$MANIFEST_SHA256" | sha256sum --check
+          files=(*)
+          test "${#files[@]}" -eq 2
+          sha256sum --check ../SHA256SUMS.txt
+      - name: Require the verified tag object
+        env:
+          TAG_OBJECT: ${{ needs.build.outputs.tag_object }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          curl --fail --silent --show-error "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" |
+            jq -e --arg object "$TAG_OBJECT" '.object.type == "tag" and .object.sha == $object'
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: release-dist/packages/
+          attestations: true

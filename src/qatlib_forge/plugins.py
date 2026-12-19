@@ -1,12 +1,4 @@
-from __future__ import annotations
+"""Compatibility import for qatlib 0.4.x."""
+from qatlib._compat import redirect
 
-from importlib import metadata
-
-
-def discover() -> dict[str, object]:
-    found: dict[str, object] = {}
-    for entry in metadata.entry_points(group="qatlib_forge.plugins"):
-        if entry.name in found: raise RuntimeError(f"duplicate plugin: {entry.name}")
-        found[entry.name] = entry.load()
-    return found
-
+redirect(__name__, "qatlib.forge.plugins")

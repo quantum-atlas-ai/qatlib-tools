@@ -31,11 +31,14 @@ class EnvTest(unittest.TestCase):
 
     def test_pool_ledger_and_stale_reap(self):
         with tempfile.TemporaryDirectory() as folder:
-            pool = Pool(budget_mib=4096, budget_cpu=2, state_dir=Path(folder), ttl=0.001)
+            pool = Pool(budget_mib=4096, budget_cpu=2, state_dir=Path(folder))
             lease = pool.acquire(2048, 1)
             self.assertEqual(pool.status()["used_mib"], 2048)
             pool.release(lease)
             self.assertEqual(pool.status()["used_mib"], 0)
+            lease = pool.acquire(2048, 1)
+            with patch("qatlib_env.pool.time.time", return_value=lease.heartbeat + pool.ttl + 1):
+                self.assertEqual(pool.status()["used_mib"], 0)
 
     def test_pool_denies_overcommit(self):
         with tempfile.TemporaryDirectory() as folder:

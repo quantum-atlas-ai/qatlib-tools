@@ -1,19 +1,4 @@
-"""Resolve renamed settings without changing the caller's environment."""
+"""Compatibility import for qatlib 0.4.x."""
+from qatlib._compat import redirect
 
-_UNSET = object()
-
-
-def legacy_name(name):
-    return "QATLAS_" + name.removeprefix("QATLIB_")
-
-
-def env_value(env, name, default=_UNSET):
-    """Read the canonical key first, including an explicitly empty value."""
-    if name in env:
-        return env[name]
-    old_name = legacy_name(name)
-    if old_name in env:
-        return env[old_name]
-    if default is _UNSET:
-        raise KeyError(name)
-    return default
+redirect(__name__, "qatlib.project.envvars")

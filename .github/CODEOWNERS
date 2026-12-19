@@ -1,4 +1,6 @@
 # Repository maintainers in the @quantum-atlas-ai organization.
-/DESIGN.md @Agony5757 @TMYTiMidlY
-/docs/design/human-contracts.sha256 @Agony5757 @TMYTiMidlY
+/GLOSSARY.md @Agony5757 @TMYTiMidlY
+/GLOSSARY.en.md @Agony5757 @TMYTiMidlY
+/docs/adr/ @Agony5757 @TMYTiMidlY
+/docs/en/adr/ @Agony5757 @TMYTiMidlY
 /.github/ @Agony5757 @TMYTiMidlY

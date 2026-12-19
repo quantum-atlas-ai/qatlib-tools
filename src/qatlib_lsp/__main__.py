@@ -4,12 +4,12 @@ from . import server
 
 
 def main(argv=None):
-    args=list(sys.argv[1:] if argv is None else argv)
-    if args and args[0]=="remote-check":
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "remote-check":
         from .remote import main as remote_main
         return remote_main(args[1:])
-    if args in (["--help"],["-h"]):
-        print("Remote queue verification: qatlib-lsp remote-check --help")
+    if args in (["--help"], ["-h"]):
+        print("Remote queue verification: python -m qatlib_lsp remote-check --help")
     return server.main(args)
 
 

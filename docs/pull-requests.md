@@ -30,14 +30,14 @@ gh pr create --draft --title "Note one fact in MyLib.Facts" --body-file /tmp/myl
 ## Verification
 
 - 当前目录：`mylib-facts-check`。head：`<git rev-parse HEAD 的 40 位 SHA>`。
-- `qatlib-env plan MyLib.Facts` — 退出码 0。`cold_or_rebuild_modules` 为 `<数字>`，`reasons` 为 `<空数组或你看到的 code>`。
-- `qatlib-env prepare` — 退出码 0。
-- `qatlib-env run -- lake build MyLib.Facts` — 退出码 0。
-- `qatlib-env run -- lake --no-build lean src/MyLib/Facts.lean` — 退出码 0。
-- 未运行：整个仓库的 `lake build`。
+- `qatlib doctor --json` — 退出码 0，确认工具链已安装、宿主机能力及准备回执为最新。
+- `qatlib prepare --json` — 退出码 0，`cold_modules` 为 `<数字>`。
+- `qatlib build MyLib.Facts --no-prepare --json` — 退出码 0。
+- `qatlib check src/MyLib/Facts.lean --no-prepare --json` — 退出码 0。
+- 未运行：整个仓库的 `qatlib build`。
 ````
 
-成功时，`gh pr view --json number,isDraft,url` 里的 `isDraft` 为 `true`，`url` 能在浏览器里打开。草稿仍然会触发本工具仓的 `CI / test`；下游 Lean 仓库是否跳过昂贵构建，由那个仓库的工作流决定。两边的差别写在[GitHub 工作流](github-ci.md)。
+成功时，`gh pr view --json number,isDraft,url` 里的 `isDraft` 为 `true`，`url` 能在浏览器里打开。如果在 Orca 工作树中协作，创建 PR 后可将 PR URL 关联回当前工作树（`orca reference add <PR_URL>`），后续按完整 head SHA 追踪检查状态。草稿仍然会触发本工具仓的 `CI / test` 与 `Native Windows unit tests`；下游 Lean 仓库是否跳过昂贵构建，由那个仓库的工作流决定。两边的差别写在[GitHub 工作流](github-ci.md)。
 
 Gitea 用标题前缀表示草稿，创建命令也不一定是 `gh`。第一次如果就在 Gitea 上，先读[审阅页里的平台差异](forge.md#gitea)。
 
@@ -58,9 +58,9 @@ gh pr checks
 | 排队或正在运行 | 还没有结论 |
 | `skipped` | 工作流触发了，这一项按条件跳过。跳过不是通过 |
 | 成功 | 这个 head 上的该作业通过了。把作业链接和 head SHA 一起写进验证记录 |
-| 没有这条工作流的运行记录 | 它可能没被触发。本工具仓的 `ci.yml` 没有路径过滤，文档改动也会运行 `CI / test`。`docs.yml` 不在拉取请求上构建 Pages |
+| 没有这条工作流的运行记录 | 它可能没被触发。本工具仓的 `ci.yml` 没有路径过滤，文档改动也会运行 `CI / test` 与 `Native Windows unit tests`。`docs.yml` 不在拉取请求上构建 Pages |
 
-`gh pr checks` 退出码为 0 只表示命令取回了结果。作业是否通过，看每一行的结论。需要按作业名汇总时，可以用 `qatlib-forge pr checks <编号> --expected-head <40 位 SHA>`。这条命令同样只负责取回；通过与否看返回的状态。字段和跳过、排队的差别在[审阅并行提交](forge.md#ci)。
+`gh pr checks` 退出码为 0 只表示命令取回了结果。作业是否通过，看每一行的结论。需要按作业名与精确 head SHA 汇总时，直接运行 `qatlib pr checks <PR 编号或 URL> --expect-head <40 位 SHA> --json`。这条命令同样只负责按提交核对与取回；通过与否看返回的状态。字段和跳过、排队的差别在[审阅并行提交](forge.md#ci)。
 
 ## 准备好了再转为就绪
 
@@ -72,6 +72,6 @@ gh pr ready
 
 成功时，同一条 `gh pr view --json isDraft,headRefOid` 里 `isDraft` 为 `false`，`headRefOid` 仍是你核对过的 SHA。
 
-改到 `DESIGN.md` 里受保护的设计正文时，保持草稿，按 [DESIGN.md](../DESIGN.md) 的人工审阅约定送审。本地先运行 `python3 scripts/check_human_contracts.py`。摘要还没批准时，脚本会打印待审摘要并以非零退出；草稿上要看候选摘要，再加 `--draft`。那是贡献指南里的门禁，不是这一页的普通文档改动所需的步骤。
+审阅共用工具的改动时，请对照[领域词表](../GLOSSARY.md)和已接受的[架构决策记录](adr/README.md)。涉及核心原则的调整由维护者确认，后续 ADR 需注明所取代的决定。
 
 合并、复用别的 head 上的结论，以及删除分支，留给审阅者。见[审阅并行提交](forge.md)。

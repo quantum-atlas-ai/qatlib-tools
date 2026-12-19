@@ -12,7 +12,10 @@ from qatlib_env import trash
 
 
 @pytest.mark.parametrize("system", ["Linux", "Darwin", "Windows"])
-@pytest.mark.parametrize("name", ["derived file", "引号'与\" $HOME; $(touch sentinel)\nnext"])
+@pytest.mark.parametrize("name", [
+    "derived file",
+    "引号'与 $HOME; $(touch sentinel)" if os.name == "nt" else "引号'与\" $HOME; $(touch sentinel)\nnext",
+])
 def test_paths_are_data_for_all_platforms(tmp_path, monkeypatch, system, name):
     path = tmp_path / name
     path.write_text("payload")
@@ -114,7 +117,11 @@ def test_windows_uses_modern_backend_and_raises_to_cancel(monkeypatch):
 def test_windows_long_descendant_is_refused_before_native_call(tmp_path):
     directory = tmp_path / ("a" * 130)
     directory.mkdir()
-    (directory / ("b" * 130)).write_text("keep")
+    child = directory / ("b" * 130)
+    if os.name == "nt":
+        # Create the fixture even if the system's long-path opt-in is disabled.
+        child = Path("\\\\?\\" + str(child))
+    child.write_text("keep")
     with pytest.raises(trash.TrashError, match="long path"):
         trash._windows_path_check(tmp_path)
 
@@ -131,28 +138,31 @@ def test_measure_hardlinks_and_symlinks(tmp_path):
     assert trash.measure(tmp_path)["apparent_bytes"] == expected
 
 
-def test_measure_does_not_recurse_windows_junction(monkeypatch):
+def test_measure_does_not_recurse_windows_junction(monkeypatch, tmp_path):
     from contextlib import nullcontext
+    root = tmp_path / "root"
     def info(path):
-        return SimpleNamespace(st_dev=1, st_ino=1 if str(path) == "/root" else 2,
+        return SimpleNamespace(st_dev=1, st_ino=1 if path == root else 2,
                                st_nlink=1, st_size=10, st_blocks=1, st_mode=stat.S_IFDIR,
-                               st_file_attributes=0 if str(path) == "/root" else 0x400)
+                               st_file_attributes=0 if path == root else 0x400)
     monkeypatch.setattr(Path, "lstat", info)
-    scandir = Mock(return_value=nullcontext([SimpleNamespace(path="/root/junction")]))
+    scandir = Mock(return_value=nullcontext([SimpleNamespace(path=str(root / "junction"))]))
     monkeypatch.setattr(trash.os, "scandir", scandir)
-    assert trash.measure(Path("/root"))["apparent_bytes"] == 20
-    scandir.assert_called_once_with(Path("/root"))
+    assert trash.measure(root)["apparent_bytes"] == 20
+    scandir.assert_called_once_with(root)
 
 
-def test_nested_mount_is_measured_and_reported_not_refused(monkeypatch):
+def test_nested_mount_is_measured_and_reported_not_refused(monkeypatch, tmp_path):
     from contextlib import nullcontext
+    root = tmp_path / "root"
+    mounted = str(root / "mounted")
     monkeypatch.setattr(Path, "lstat", lambda path: SimpleNamespace(
-        st_dev=1 if str(path) == "/root" else 2, st_ino=1, st_nlink=1,
-        st_size=10, st_blocks=1, st_mode=stat.S_IFDIR if str(path) == "/root" else stat.S_IFREG))
-    monkeypatch.setattr(trash.os, "scandir", lambda path: nullcontext([SimpleNamespace(path="/root/mounted")]))
-    row = trash.measure(Path("/root"))
+        st_dev=1 if path == root else 2, st_ino=1, st_nlink=1,
+        st_size=10, st_blocks=1, st_mode=stat.S_IFDIR if path == root else stat.S_IFREG))
+    monkeypatch.setattr(trash.os, "scandir", lambda path: nullcontext([SimpleNamespace(path=mounted)]))
+    row = trash.measure(root)
     assert row["apparent_bytes"] == 20
-    assert row["nested_mounts"] == ["/root/mounted"]
+    assert row["nested_mounts"] == [mounted]
 
 
 def test_windows_path_walk_prunes_junctions(monkeypatch):

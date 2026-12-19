@@ -15,8 +15,9 @@ const TOPICS = [
   'github-ci',
   'actions-timing',
   'build',
+  'resource-governance',
   'r2-cache',
-  'verification',
+  'verification', 'verifier-api', 'verifier',
   'lean-docs',
   'forge',
   'runner',
@@ -24,85 +25,45 @@ const TOPICS = [
   'promotion',
 ];
 
-function rewriteLinks(content, { isEn = false, inDocsSubdir = false } = {}) {
-  let out = content;
-  // Strip human-contract HTML comments from rendered site output
-  out = out.replace(/^\s*<!--\s*human-contract:(?:start|end)\s*-->\s*\n?/gm, '');
-
-  const prefix = isEn ? '/en' : '';
-
-  // Map root Markdown cross-references to clean VitePress routes
-  const rootMap = {
-    'README.md': '/guide',
-    'README.en.md': `/en/guide`,
-    './README.md': `${prefix}/guide`,
-    '../README.md': `${prefix}/guide`,
-    'DESIGN.md': `${prefix}/design`,
-    'DESIGN.en.md': `/en/design`,
-    './DESIGN.md': `${prefix}/design`,
-    '../DESIGN.md': `${prefix}/design`,
-    'CONTRIBUTING.md': `${prefix}/contributing`,
-    'CONTRIBUTING.en.md': `/en/contributing`,
-    './CONTRIBUTING.md': `${prefix}/contributing`,
-    '../CONTRIBUTING.md': `${prefix}/contributing`,
-    './LICENSE': 'https://github.com/quantum-atlas-ai/qatlib-tools/blob/main/LICENSE',
-    'LICENSE': 'https://github.com/quantum-atlas-ai/qatlib-tools/blob/main/LICENSE',
-    'docs/design/human-contracts.sha256':
-      'https://github.com/quantum-atlas-ai/qatlib-tools/blob/main/docs/design/human-contracts.sha256',
-  };
-
-  out = out.replace(/\]\(([^)]+)\)/g, (full, target) => {
-    if (/^(https?:|mailto:|#)/.test(target)) return full;
-    const [rawPath, hash] = target.split('#');
-    const anchor = hash ? `#${hash}` : '';
-
-    if (rootMap[rawPath]) {
-      return `](${rootMap[rawPath]}${anchor})`;
-    }
-    const tailMap = {
-      'README.md': `${prefix}/guide`,
-      'README.en.md': '/en/guide',
-      'DESIGN.md': `${prefix}/design`,
-      'DESIGN.en.md': '/en/design',
-      'CONTRIBUTING.md': `${prefix}/contributing`,
-      'CONTRIBUTING.en.md': '/en/contributing',
-    };
-    const baseName = rawPath.split('/').pop();
-    if (tailMap[baseName] && /^(?:\.\/|\.\.\/)/.test(rawPath)) {
-      return `](${tailMap[baseName]}${anchor})`;
-    }
-    // Map docs/<topic>.md or docs/en/<topic>.md or sibling <topic>.md inside docs/
-    const mDocsEn = rawPath.match(/^(?:\.\/|\.\.\/)?docs\/en\/([a-z0-9-]+)\.md$/);
-    if (mDocsEn) {
-      return `](/en/docs/${mDocsEn[1]}${anchor})`;
-    }
-    const mDocs = rawPath.match(/^(?:\.\/|\.\.\/)?docs\/([a-z0-9-]+)\.md$/);
-    if (mDocs) {
-      return `](${prefix}/docs/${mDocs[1]}${anchor})`;
-    }
-    if (inDocsSubdir) {
-      const mSibling = rawPath.match(/^(?:\.\/)?([a-z0-9-]+)\.md$/);
-      if (mSibling && TOPICS.includes(mSibling[1])) {
-        return `](${prefix}/docs/${mSibling[1]}${anchor})`;
-      }
-    }
-    return full;
-  });
-
-  return out;
+const adrFiles = fs.readdirSync(path.join(repoRoot, 'docs/adr'))
+  .filter(name => /^\d{4}-[a-z0-9-]+\.md$/.test(name)).sort();
+const pages = new Map();
+for (const [locale, suffix] of [['', ''], ['en/', '.en']]) {
+  pages.set(`README${suffix}.md`, `${locale}guide.md`);
+  pages.set(`GLOSSARY${suffix}.md`, `${locale}glossary.md`);
+  pages.set(`CONTRIBUTING${suffix}.md`, `${locale}contributing.md`);
+  for (const topic of TOPICS) {
+    pages.set(`docs/${locale}${topic}.md`, `${locale}docs/${topic}.md`);
+  }
+  pages.set(`docs/${locale}adr/README.md`, `${locale}docs/adr/index.md`);
+  for (const name of adrFiles) {
+    pages.set(`docs/${locale}adr/${name}`, `${locale}docs/adr/${name}`);
+  }
 }
 
-function copyMapped(relSrc, relDest, { guideTitle, ...opts }) {
-  const fullSrc = path.join(repoRoot, relSrc);
-  if (!fs.existsSync(fullSrc)) {
-    throw new Error(`Missing documentation source file: ${fullSrc}`);
-  }
-  let raw = fs.readFileSync(fullSrc, 'utf8');
+function copyMapped(relSrc, relDest) {
+  let raw = fs.readFileSync(path.join(repoRoot, relSrc), 'utf8');
+  const guideTitle = { 'README.md': '手册首页', 'README.en.md': 'Handbook' }[relSrc];
   if (guideTitle) {
     raw = raw.replace(/^<div align="center">\r?\n[\s\S]*?\r?\n<\/div>\r?\n\r?\n---\r?\n/,
       () => `# ${guideTitle}\n`);
   }
-  const transformed = rewriteLinks(raw, opts);
+  const sourceDir = path.posix.dirname(relSrc);
+  const transformed = raw
+    .replace(/<!--\s*diagram:worktree-cache\s*-->/g, '<WorktreeCacheDiagram />')
+    .replace(/<!--\s*diagram:orca-workflow\s*-->/g, '<OrcaWorkflowDiagram />')
+    .replace(/\]\(([^)]+)\)/g, (full, target) => {
+    if (/^(?:[\w+.-]+:|\/|#)/.test(target)) return full;
+    const [, relative, anchor = ''] = /^([^#]+)(#.*)?$/.exec(target) ?? [];
+    if (!relative) return full;
+    const sourcePath = path.posix.join(sourceDir, relative);
+    const destination = pages.get(sourcePath);
+    if (destination) return `](/${destination}${anchor})`;
+    if (sourcePath === 'LICENSE') {
+      return `](https://github.com/quantum-atlas-ai/qatlib-tools/blob/main/LICENSE${anchor})`;
+    }
+    return full;
+  });
   const fullDest = path.join(srcDir, relDest);
   fs.mkdirSync(path.dirname(fullDest), { recursive: true });
   fs.writeFileSync(fullDest, transformed, 'utf8');
@@ -118,6 +79,8 @@ for (const asset of [
   'qatlib-tools-wordmark.svg',
   'qatlib-tools-wordmark-dark.svg',
   'qatlib-tools-social-preview.png',
+  'quantumatlas-emblem-light.svg',
+  'quantumatlas-emblem-dark.svg',
   'favicon/favicon-adaptive.svg',
   'favicon/favicon.ico',
   'favicon/favicon-light-16x16.png',
@@ -129,29 +92,25 @@ for (const asset of [
   fs.copyFileSync(path.join(assetsDir, asset), path.join(publicDir, path.basename(asset)));
 }
 
-// Copy landing pages crafted for VitePress root
-fs.copyFileSync(path.join(siteDir, 'base-pages/index.md'), path.join(srcDir, 'index.md'));
-fs.copyFileSync(path.join(siteDir, 'base-pages/en/index.md'), path.join(srcDir, 'en/index.md'));
+// Copy landing & reference pages crafted for VitePress root
+for (const page of [
+  'index.md',
+  'en/index.md',
+  'cli.md',
+  'en/cli.md',
+  'skills.md',
+  'en/skills.md',
+  'cache-board.md',
+  'en/cache-board.md',
+]) {
+  fs.copyFileSync(path.join(siteDir, 'base-pages', page), path.join(srcDir, page));
+}
 
 // Keep the legacy locale entry out of the VitePress pages and sitemap.
 fs.cpSync(path.join(siteDir, 'base-pages/zh'), path.join(publicDir, 'zh'), { recursive: true });
 
-// Chinese single-source documents
-copyMapped('README.md', 'guide.md', { guideTitle: '手册首页' });
-copyMapped('DESIGN.md', 'design.md', { isEn: false, inDocsSubdir: false });
-copyMapped('CONTRIBUTING.md', 'contributing.md', { isEn: false, inDocsSubdir: false });
-
-for (const topic of TOPICS) {
-  copyMapped(`docs/${topic}.md`, `docs/${topic}.md`, { isEn: false, inDocsSubdir: true });
-}
-
-// English counterparts
-copyMapped('README.en.md', 'en/guide.md', { isEn: true, guideTitle: 'Handbook' });
-copyMapped('DESIGN.en.md', 'en/design.md', { isEn: true, inDocsSubdir: false });
-copyMapped('CONTRIBUTING.en.md', 'en/contributing.md', { isEn: true, inDocsSubdir: false });
-
-for (const topic of TOPICS) {
-  copyMapped(`docs/en/${topic}.md`, `en/docs/${topic}.md`, { isEn: true, inDocsSubdir: true });
+for (const [source, destination] of pages) {
+  copyMapped(source, destination);
 }
 
 console.log('Synced single-source Markdown files into site/src/ successfully.');

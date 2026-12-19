@@ -19,7 +19,7 @@ class ExactPromotionLockTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.consumer = self.root / 'consumer'
         (self.consumer / 'ConsumerLib').mkdir(parents=True)
         self.public = self.root / 'public'
@@ -107,7 +107,8 @@ class ExactPromotionLockTests(unittest.TestCase):
         other = self.root / 'other.lean'
         write(other, self.module.read_text())
         self.module.rename(self.root / 'saved-module.lean')
-        self.module.symlink_to(other)
+        from tests._links import make_symlink
+        make_symlink(self.module, other)
         with self.assertRaisesRegex(ValueError, 'redirected Lean source'):
             promotion.verify_locked_source(self.consumer, self.public)
 

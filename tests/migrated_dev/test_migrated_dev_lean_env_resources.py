@@ -87,7 +87,8 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(host.memory_headroom, 12 * resources.GIB)
         self.assertEqual(host.memory_budget, 12 * resources.GIB)
         automatic = resources.resolve_config(self.repo, env=self.env, probe=host)
-        self.assertEqual(automatic.configuration.local_pool_mib, 12 * 1024)
+        self.assertEqual(automatic.configuration.local_pool_mib, 40 * 1024)
+        self.assertEqual(automatic.values["memory_budget"], 6 * resources.GIB)
         explicit = resources.resolve_config(self.repo, {"local_pool_mib": 1024}, self.env, probe=host)
         self.assertEqual(explicit.configuration.local_pool_mib, 1024)
 
@@ -111,7 +112,7 @@ class ResourceTests(unittest.TestCase):
                "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
         result = subprocess.run([sys.executable, "-B", "-m", "qatlib_env.workspace", "--project", str(self.repo),
                                  "config", "explain", "--jobs", "6"], env=env, text=True,
-                                 capture_output=True, check=True)
+                                 capture_output=True, check=True, timeout=60)
         report = json.loads(result.stdout)
         self.assertEqual(report["values"]["jobs"], 6)
         self.assertEqual(report["sources"]["jobs"], "command-line")

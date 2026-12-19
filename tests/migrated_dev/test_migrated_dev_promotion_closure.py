@@ -13,8 +13,8 @@ class PromotionClosureTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.source = Path(self.temp.name) / 'source'
-        self.public = Path(self.temp.name) / 'public'
+        root = Path(self.temp.name).resolve()
+        self.source, self.public = root / 'source', root / 'public'
         (self.source / 'ConsumerLib').mkdir(parents=True)
         (self.public / 'Qatlib').mkdir(parents=True)
 
@@ -152,7 +152,7 @@ def prose := "import ConsumerLib.Tests.Fake"
         self.write(other, f'import {provider}\n', public=True)
         result = self.closure([candidate])
         self.assert_failed(result, 'import cycle:')
-        self.assertTrue(any('Shared/Defs.lean:1' in error for error in result.errors))
+        self.assertTrue(any('Shared/Defs.lean:1' in error.replace('\\', '/') for error in result.errors))
         self.write(provider, f'import {candidate}\n', public=True)
         result = self.closure([candidate])
         self.assert_failed(result, 'public provider')

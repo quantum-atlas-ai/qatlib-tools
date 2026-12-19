@@ -55,11 +55,11 @@ srcDir="checks"
     (tmp_path / "checks/Spec/Basic.lean").write_text("example : True := by trivial\n")
     expected = ["source/Orion", "checks/Spec", "lakefile.toml", "lean-toolchain", "lake-manifest.json"]
     assert ci.source_inputs(tmp_path, "LibraryTarget") == expected
-    locked = "f" * 40
-    result = subprocess.CompletedProcess([], 0, stdout=str(tmp_path) + "\n" + locked + "\n")
-    with patch.object(ci.supervisor, "run", return_value=result):
-        assert ci.source_checkout(tmp_path, locked, {})
-        assert not ci.source_checkout(tmp_path, "e" * 40, {})
+    from tests._git_fixture import snapshot
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    locked = snapshot(tmp_path)
+    assert ci.source_checkout(tmp_path, locked, {})
+    assert not ci.source_checkout(tmp_path, "e" * 40, {})
 
 
 def test_source_dependency_selection_never_guesses_between_multiple_locks(tmp_path):

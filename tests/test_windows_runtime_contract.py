@@ -11,6 +11,7 @@ import pytest
 import tests._bootstrap  # noqa: F401
 from qatlib_env import compiler, prepare, resources, workspace
 from qatlib_env.backends import windows
+from tests._toolchain_fixture import toolchain_env
 
 
 @pytest.fixture
@@ -28,8 +29,10 @@ def win32(monkeypatch):
 
 
 @pytest.fixture
-def environment():
-    return {"QATLIB_JOBS": "2", "QATLIB_LEAN_THREADS": "3", "QATLIB_MEMORY_BUDGET": str(4 * resources.GIB),
+def environment(tmp_path, monkeypatch):
+    pinned = toolchain_env(tmp_path, tmp_path / "elan")
+    monkeypatch.setenv("ELAN_HOME", pinned["ELAN_HOME"])
+    return {**pinned, "QATLIB_JOBS": "2", "QATLIB_LEAN_THREADS": "3", "QATLIB_MEMORY_BUDGET": str(4 * resources.GIB),
             "QATLIB_HEAVY_PATTERNS": "", "QATLIB_HEAVY_JOBS": "1",
             "QATLIB_STAGE_TIMEOUT": "5", "QATLIB_MODULE_TIMEOUT": "0.12"}
 
@@ -42,16 +45,14 @@ def test_windows_skips_posix_overlay_and_preserves_module_timeout(win32, environ
     original = dict(environment)
     effective = workspace.command_runtime_environment(tmp_path, environment, command)
     assert effective["LEAN_NUM_THREADS"] == "3" and effective["QATLIB_MODULE_TIMEOUT"] == "0.12"
-    assert "LEAN_SYSROOT" not in effective and environment == original
+    assert Path(effective["LEAN_SYSROOT"]) == tmp_path / "elan/toolchains/leanprover--lean4---v4.35.0"
+    assert environment == original
     overlay.assert_not_called()
 
 
-@pytest.mark.parametrize("patterns", [None, "BalancedGram", "*.Heavy.*,Expensive"])
+@pytest.mark.parametrize("patterns", ["MemoryIntensive", "*.Heavy.*,Expensive"])
 def test_windows_slot_contract_is_rejected_before_launch(win32, environment, tmp_path, patterns):
-    if patterns is None:
-        environment.pop("QATLIB_HEAVY_PATTERNS")
-    else:
-        environment["QATLIB_HEAVY_PATTERNS"] = patterns
+    environment["QATLIB_HEAVY_PATTERNS"] = patterns
     with pytest.raises(ValueError, match=r"heavy_patterns/heavy_jobs.*heavy_patterns=\[\]"):
         workspace.command_runtime_environment(tmp_path, environment, ["lake", "build"])
 
@@ -100,6 +101,40 @@ def test_build_and_bootstrap_share_job_limits_and_timeouts(win32, environment, t
     assert "per-compiler -M and heavy-module slots are unavailable" in capsys.readouterr().err
 
 
+def test_pinned_mathlib_module_uses_job_and_pool_without_scanning_imports(win32, environment, tmp_path, monkeypatch):
+    from qatlib_env import budget
+
+    (tmp_path / "lake-manifest.json").write_text(
+        '{"packages":[{"name":"mathlib","type":"git","url":"https://github.com/leanprover-community/mathlib4",'
+        '"rev":"' + "a" * 40 + '"}]}')
+    lease = Mock(return_value=nullcontext())
+    monkeypatch.setattr(workspace, "_pool_scope", lease)
+    monkeypatch.setattr(budget, "SourceGraph", Mock(wraps=budget.SourceGraph,
+                                                  side_effect=AssertionError("import graph scanned")))
+    job = Mock()
+    job.attach_pid.return_value = True
+    monkeypatch.setattr(windows, "JobObject", Mock(return_value=job))
+
+    def child(command, **kwargs):
+        kwargs["process_callback"](SimpleNamespace(pid=123))
+        return subprocess.CompletedProcess(command, 0, stdout="ok")
+
+    monkeypatch.setattr(workspace.supervisor, "run", child)
+    assert workspace.run(["lake.exe", "exe", "cache", "get", "Mathlib.Init"], cwd=tmp_path,
+                         env=environment, capture=True) == "ok"
+    assert lease.call_args.kwargs["building"] and lease.call_args.kwargs["check_headroom"]
+    job.attach_pid.assert_called_once_with(123)
+    assert budget.command_request(["lake", "exe", "cache", "get"], tmp_path)[2]
+    assert budget.command_request(["lake", "exe", "cache", "get", "Other.Init"], tmp_path)[2]
+    assert budget.command_request(["lake", "exe", "cache", "get", "Mathlib.Init", "--unsafe"], tmp_path)[2]
+    automatic = Mock()
+    monkeypatch.setattr(prepare, "prepare", automatic)
+    monkeypatch.setattr(workspace, "environment", Mock(return_value=environment))
+    assert workspace.cli_main(["--project", str(tmp_path), "run", "--",
+                               "lake", "exe", "cache", "get", "Mathlib.Init"]) == 0
+    automatic.assert_not_called()
+
+
 @pytest.mark.parametrize("bootstrap", [False, True])
 def test_disabled_job_is_refused_even_for_light_builds(win32, environment, tmp_path, monkeypatch, bootstrap):
     environment["QATLIB_USE_JOB_OBJECT"] = "0"
@@ -135,7 +170,7 @@ def test_job_failures_close_handle_and_propagate(win32, environment, monkeypatch
 
 
 def test_cache_bootstrap_rejects_slots_before_pool_or_child(win32, environment, tmp_path, monkeypatch):
-    environment["QATLIB_HEAVY_PATTERNS"] = "BalancedGram"
+    environment["QATLIB_HEAVY_PATTERNS"] = "MemoryIntensive"
     monkeypatch.setattr(resources, "resolve_config", Mock(return_value=SimpleNamespace(environment=lambda base: base)))
     runner = Mock()
     monkeypatch.setattr(workspace.supervisor, "run", runner)

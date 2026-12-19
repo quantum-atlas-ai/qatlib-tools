@@ -1,10 +1,10 @@
 # Five-minute check
 
-This page has one goal: in a **checkout of this tools repository**, verify that `qatlib-env` is installed and can read the handbook and the local configuration. It does not download a Lean toolchain or compile Lean.
+This page has one goal: in a **checkout of this tools repository**, verify that the unified `qatlib` CLI is installed and can read the offline handbook, locate the packaged Agent Skill, and run read-only diagnostics. Nothing on this page downloads a Lean toolchain or compiles Lean.
 
-Start in the checkout root of `qatlib-tools`, where `pyproject.toml` and `docs/` are visible. Make sure `uv` and Python 3.11 or newer are already installed (GitHub CI for this repository uses Python 3.12).
+Start in the checkout root of `qatlib-tools` (where `pyproject.toml`, `docs/`, and `skills/qatlib/SKILL.md` live) with `uv` and Python 3.11 or newer installed (GitHub CI uses Python 3.12).
 
-## Install this checkout
+## 1. Install this checkout
 
 From the checkout root, run:
 
@@ -12,53 +12,68 @@ From the checkout root, run:
 uv tool install .
 ```
 
-`uv` sets up a separate tool environment for `qatlib-env`, `qatlib-retrieve`, `qatlib-forge`, and `qatlib-lean-tools`. This writes to the `uv` tool environment and leaves the source files in the checkout intact.
+`uv` creates an isolated tool environment for the single public `qatlib` entry point (also invocable as `python -m qatlib`) without modifying files in the checkout.
 
-From a Lake TOML project, use `qatlib-lean-tools retrieve --prefix MyLib.` for qualified names, `qatlib-lean-tools retrieve --substring identity` for a literal name fragment, or `qatlib-lean-tools retrieve --module MyLib.Basic --kind theorem --json` for theorems defined in one module. Use `--project PATH` to select a checkout. The command reads project libraries and available locked TOML dependencies directly and reports lexical coverage gaps as warnings. Signatures are the written source headers, with enclosing variables in `variable_context`.
-
-Use `qatlib-lean-tools env --project PATH --json` to inspect the initial toolchain, linked worktree, and artifact layout without preparing the checkout. Cache layout indicates presence. Lake validates the requested artifacts during `qatlib-lean-tools env run --project PATH --json -- lake --no-build lean File.lean`. A cache miss fails the native check. Ordinary builds still use the cold-module budget. `env prepare --project PATH --json` records dependency preparation and cache recovery. Each report contains `phase_timings` in milliseconds, with `null` for phases that did not run. Child output streams to stderr in JSON mode.
-
-Once installation succeeds, open a new terminal and run `qatlib-env --help`; the help text should include `docs`. If your shell cannot find the command, follow the `PATH` note in [Install](install.md) to add the directory printed by `uv tool dir --bin`, then return here.
-
-For other installation options—pinning a specific commit, installing a wheel, adjusting Windows paths, or installing the version locked by a downstream Lean repository—see [Install](install.md). For this check, the command above is all you need.
-
-In a Lean project, run `qatlib-env install-toolchain` to install and verify the pinned release, followed by `qatlib-env prepare`. See the install guide for the optional Git mirror and verified toolchain archive.
-
-## Read the topic list
+Open a fresh terminal and confirm the installation:
 
 ```bash
-qatlib-env docs --list
+qatlib --version
+qatlib --help
 ```
 
-On success, standard output prints one topic name per line without a `.md` suffix, including `quickstart`, `worktrees`, `pull-requests`, and `github-ci`. Those names correspond to the Chinese topics under `docs/`. To read a topic, pass its name (for example, `qatlib-env docs worktrees`).
+Check that the version matches your chosen checkout. The top-level commands are `init`, `runner`, `prepare`, `build`, `check`, `run`, `doctor`, `retrieve`, `pr`, `cache`, `docs`, `skills`. Preview a locked project scaffold with `qatlib init MyDemo --dry-run --json`. If the shell cannot find `qatlib`, add the directory printed by `uv tool dir --bin` to `PATH` (see [Install](install.md)).
 
-Running `qatlib-env docs` with no topic prints `README.md` from the repository root. Note that this offline command prints the Chinese text; the English pages live on the site under `/en/`.
+New projects pin [Qatlib v2026.12.9](https://github.com/quantum-atlas-ai/qatlib/releases/tag/v2026.12.9). The example imports only `Qatlib.Concepts.Circuit.Reversible.QuantumCircuit.ReversibleCopy.Bennett` and calls `bennett_gate_count` to check the gate count for computing, copying and uncomputing. Dependency preparation and cache downloads can still cover the whole package. With `--preset minimal` the example imports only `Init`. Run `qatlib init . --preset qatlib --dry-run --json` to review a pin change in an existing project. The tool leaves the dependency lock intact. For a smaller first check, see [restoring selected modules](build.md#qatlib-module-cache).
 
-## See where the configuration comes from
+For pinning a Git commit, verifying a wheel SHA-256, configuring Windows PowerShell UTF-8 and short paths, or installing a downstream repository's pinned tools version, see [Install](install.md).
+
+## 2. Read the offline handbook and Agent Skill path
 
 ```bash
-qatlib-env config explain --json
+qatlib docs --list
+qatlib docs --skill-path
 ```
 
-On success, the command exits with status 0 and prints a single JSON object to standard output. Review these fields:
+- `qatlib docs --list` prints one Chinese topic name per line (without `.md`), including `quickstart`, `worktrees`, `pull-requests`, and `github-ci`. Pass a topic name to read it (for example, `qatlib docs worktrees`), or run `qatlib docs` with no topic to print `README.md`. The English handbook lives under `/en/` on the docs site.
+- `qatlib docs --skill-path` (or `qatlib skills path qatlib`) prints the absolute path to the packaged `skills/qatlib/SKILL.md`, so AI agents and orchestrators can load the exact version-matched Plan A Skill (inspect offline anytime with `qatlib skills list` or `qatlib skills get qatlib`).
 
-| Field | What it tells you |
+## 3. Run read-only diagnostics in a Lean project
+
+From any Lean 4 project checkout, run:
+
+```bash
+qatlib doctor --project /path/to/lean-project --json
+```
+
+`doctor` is strictly local and read-only: **it never downloads a toolchain, fetches dependencies, or acquires a pool lease**. Key JSON blocks include:
+
+| Field | What it reports |
 | --- | --- |
-| `resources` | Detected memory, CPUs, and visible limits |
-| `automatic` | Values derived before extra overrides |
-| `values` | Parameters in effect for this invocation |
-| `configuration.routing` | Routing and repository configuration in effect |
-| `sources` and `configuration.sources` | Which layer supplied each value |
-| `warnings` | Messages to review; an empty array means no warnings |
-| `paths` | Locations under `QATLIB_HOME` (default `~/.qatlib`) |
+| `toolchain` | Pinned `lean-toolchain` release and local completeness (exits `78` if missing; never triggers an implicit Elan shim download) |
+| `host_capability` | Native isolation tier on this host (such as `linux-cgroup-v2` or `windows-job-object`) |
+| `config` | Resolved `qatlib.toml` multi-layer inheritance, effective resource limits, provenance, and `paths` |
+| `pool` | Current shared verification pool usage and ceiling |
+| `prepare_receipt` | Freshness of `.lake/qatlib/prepare-receipt.json` in this worktree |
+| `packages` / `cache` | Locked dependency checkouts and local `LAKE_CACHE_DIR` artifact health |
 
-This command does not create those directories, fetch dependencies, or acquire a build-pool lease. Once the JSON appears on screen, you can stop. There is nothing to edit on this page.
+When you are ready to prepare a Lean checkout:
+
+```bash
+# If doctor reports toolchain_missing (exit 78), authorize explicit installation
+qatlib prepare --install-toolchain --json
+# Once the pinned toolchain is installed
+qatlib prepare --json
+```
+
+## Exit codes and structured receipts
+
+The canonical exit-code table (`0`/`1`/`2`/`69`/`75`/`78`/`124`/`130`/`143`) and `--json` / `QATLIB_RESULT` contracts live in `qatlib --help`, the site's **CLI & Exit Codes** page, and [Build Environment, Caching, and Resource Control](build.md). During initial setup, watch mainly for `78` (missing pinned toolchain—run `qatlib prepare --install-toolchain`) and `75` (local pool busy—queue with `--wait-admission`).
 
 ## How long the first Lean build takes
 
-With the three steps above complete, the tools themselves are verified. In a Lean repository, the first `qatlib-env prepare` or `lake build` is the step that may download a Lean toolchain, fetch locked dependency sources, and unpack or compile artifacts. That run often takes much longer than these five minutes, though it is shorter when the shared cache already holds the dependencies. Continue with [A second worktree](worktrees.md).
+With these three steps complete, the tools installation is verified. Running `qatlib prepare` or `qatlib build` for the first time in a Lean repository is what may download the pinned toolchain, materialize locked dependencies, and unpack or compile artifacts; warm shared caches make subsequent worktrees much faster. Continue with [A second worktree](worktrees.md).
 
 ## Where to go next
 
-- To edit a Lean repository, open [A second worktree](worktrees.md).
-- To make changes to `qatlib-tools` itself, open [Pull requests](pull-requests.md). You can find the local self-test commands in the [contributing guide](../../CONTRIBUTING.en.md#self-test).
+- To edit and verify a Lean repository (standalone or inside Orca), open [A second worktree](worktrees.md).
+- To contribute changes to `qatlib-tools` itself, open [Pull requests](pull-requests.md) and see the [contributing guide](../../CONTRIBUTING.en.md#self-test).

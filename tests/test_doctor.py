@@ -5,11 +5,15 @@ import json
 import os
 import subprocess
 from pathlib import Path
+import time
 
 import pytest
 
 from qatlib_env import doctor
 from qatlib_env.__main__ import main
+from qatlib.cli import main as qatlib_main
+from qatlib.env import budget
+from qatlib.env import resource_summary
 from tests._git_fixture import snapshot
 
 TOOLCHAIN = "leanprover/lean4:v4.35.0"
@@ -33,9 +37,10 @@ def manifest(project, entries):
     write(project / "lake-manifest.json", json.dumps({"packagesDir": ".lake/packages", "packages": entries}))
 
 
-def report(project, capsys, *, source=None, exit_code=0):
+def report(project, capsys, *, source=None, exit_code=0, verify_cache=False):
     options = ["--source-root", str(source)] if source else []
-    assert main([*options, "doctor", "--project", str(project), "--json"]) == exit_code
+    verification = ["--verify-cache"] if verify_cache else []
+    assert main([*options, "doctor", "--project", str(project), "--json", *verification]) == exit_code
     output = capsys.readouterr()
     assert output.err == ""
     return json.loads(output.out)
@@ -75,11 +80,98 @@ def test_doctor_cold_project_uses_elan_cache_without_creating_it(setup, monkeypa
     assert result["toolchain"]["resolved_prefix"] == str(prefix.resolve())
     assert result["toolchain"]["missing"] == []
     assert result["cache"]["path"] == str(prefix / "lake/cache")
+    assert result["cache"]["verification_mode"] == "fast"
     assert result["builds"][0]["restore"]["mode"] == "hardlink_eligible"
     assert set(findings(result)) == {"cache_artifacts_missing", "cache_output_mappings_missing"}
     assert result["status"] == "warning"
     assert not (prefix / "lake").exists()
     assert not (project / ".lake").exists()
+
+
+def test_resource_summary_never_walks_or_starts_a_process(setup, monkeypatch, capsys):
+    project, _, cache = setup
+    state = project / "state-home"
+    monkeypatch.setenv("QATLIB_HOME", str(state))
+    monkeypatch.delenv("QATLIB_LOCKED_PACKAGE_POOL", raising=False)
+    monkeypatch.delenv("QATLIB_LOCKED_PACKAGE_POOL_READ_ONLY", raising=False)
+    monkeypatch.setenv("LAKE_ARTIFACT_CACHE", "YES")
+    monkeypatch.setenv("LAKE_RESTORE_ARTIFACTS", "0")
+    monkeypatch.setenv("QATLIB_DISK_SOFT_PERCENT", "72.5")
+    monkeypatch.setenv("QATLIB_DISK_HARD_PERCENT", "80")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail(f"unexpected recursive scan or external command: {args!r}")
+
+    monkeypatch.setattr(Path, "rglob", forbidden)
+    monkeypatch.setattr(os, "walk", forbidden)
+    popen = subprocess.Popen
+
+    def git_only(command, *args, **kwargs):
+        if Path(command[0]).stem.casefold() != "git":
+            forbidden(command)
+        return popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", git_only)
+    monkeypatch.setattr(resource_summary.Pool, "acquire", forbidden)
+    first = report(project, capsys)["resource_summary"]
+    assert first["package_pool"] == {"enabled": False, "mode": "none", "read_only_consumer": False,
+                                     "entries": 0, "usable": False}
+    assert first["lake_reuse"]["cache_directory"] == str(cache)
+    assert first["lake_reuse"]["artifact_cache"]["enabled"] is True
+    assert first["lake_reuse"]["restore_artifacts"]["enabled"] is False
+    assert first["watermarks"] == {"soft_percent": 72.5, "hard_percent": 80, "reason": None}
+    assert first["volumes"]["worktree"]["total_bytes"] > 0
+    assert first["package_measurement"]["reason"] == "sample_missing"
+    assert not state.exists()
+
+    now = time.time()
+    sample = {"sampled_at": now, "eligible_worktrees": 2, "covered_worktrees": 2,
+              "packages_logical_bytes": 40, "duplicate_package_bytes": 10, "duplicate_package_ratio": 0.25}
+    resource_summary.write_package_sample(sample, os.environ)
+    times = []
+    for _ in range(20):
+        start = time.perf_counter()
+        measured = resource_summary.collect_resource_summary(project, os.environ, cache=cache)
+        times.append(time.perf_counter() - start)
+    assert sorted(times)[18] < 0.05
+    assert measured["package_measurement"]["duplicate_package_ratio"] == 0.25
+
+    fixture_root = project.parent.resolve()
+    if os.name != "nt":
+        fixture_root.chmod(0o700)
+    directory = fixture_root / "seeds"
+    directory.mkdir(mode=0o700)
+    (directory / "publisher.json").write_text(
+        '{"schema":1,"domain":"reviewed","export":true}', encoding="utf-8")
+    (directory / "status.json").write_text(
+        '{"schema":1,"entries":5,"mode":"reflink"}', encoding="utf-8")
+    for path in directory.iterdir():
+        path.chmod(0o444)
+    monkeypatch.setenv("QATLIB_LOCKED_PACKAGE_POOL", str(directory))
+    monkeypatch.setenv("QATLIB_LOCKED_PACKAGE_POOL_READ_ONLY", "1")
+    monkeypatch.setenv("QATLIB_LOCKED_PACKAGE_POOL_TRUST_DOMAIN", "reviewed")
+    timed = []
+    for _ in range(20):
+        start = time.perf_counter()
+        enabled = resource_summary.collect_resource_summary(project, os.environ, cache=cache)["package_pool"]
+        timed.append(time.perf_counter() - start)
+    # Use the real doctor command as well as the budget for its added summary.
+    assert sorted(timed)[18] < 0.05
+    assert report(project, capsys)["resource_summary"]["package_pool"] == enabled
+    assert enabled == {"enabled": True, "mode": "reflink", "read_only_consumer": True,
+                       "entries": 5, "usable": True}
+    assert not (directory / "activity.lock").exists()
+
+    path = resource_summary.package_sample_path(os.environ)
+    path.write_bytes(b" " * resource_summary.MAX_SAMPLE_BYTES + b"x")
+    assert report(project, capsys)["resource_summary"]["package_measurement"]["reason"] == "invalid_sample"
+    path.write_bytes(b"\xff")
+    assert report(project, capsys)["resource_summary"]["package_measurement"]["reason"] == "invalid_sample"
+    resource_summary.write_package_sample({**sample, "sampled_at": now - 2 * resource_summary.SAMPLE_MAX_AGE_SECONDS},
+                                          os.environ)
+    expired = report(project, capsys)["resource_summary"]["package_measurement"]
+    assert expired["duplicate_package_ratio"] is None
+    assert expired["stale"] and expired["reason"] == "sample_expired"
 
 
 def test_doctor_reports_bad_inputs_and_still_inspects_explicit_cache(setup, capsys):
@@ -119,7 +211,7 @@ def test_doctor_distinguishes_pins_and_mirrors(setup, tmp_path, capsys):
     unpinned = "a" * 40
     manifest(project, [
         {"name": "«Aligned»", "type": "git", "rev": revision},
-        {"name": "FromMirror", "type": "git", "rev": revision},
+        {"name": "FromMirror", "type": "git", "rev": revision, "url": origin.as_uri()},
         {"name": "Missing", "type": "git", "rev": unpinned},
         {"name": "Local", "type": "path", "dir": "local"},
         {"name": "Invalid", "type": "git", "rev": "main"},
@@ -156,6 +248,46 @@ def test_doctor_detects_downloaded_artifacts_without_published_mappings(setup, c
     assert set(findings(result)) == {"unmapped_cache_artifacts"}
 
 
+def test_default_doctor_bounds_metadata_and_skips_cache_contents(setup, monkeypatch, capsys):
+    project, _, cache = setup
+    write(cache / "artifacts" / ARCHIVE, "archive")
+    for key in range(doctor.DIRECTORY_ENTRY_LIMIT + 1):
+        write(cache / f"outputs/Example/{key:016x}.json", "{")
+
+    def prohibited(*args, **kwargs):
+        pytest.fail("fast doctor must use bounded metadata and skip mapping validation")
+
+    original_open = Path.open
+
+    def guard_open(path, *args, **kwargs):
+        if path.is_relative_to(cache / "outputs"):
+            prohibited()
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as fast:
+        fast.setattr(Path, "open", guard_open)
+        fast.setattr(doctor, "_scan_files", prohibited)
+        fast.setattr(doctor, "package_cache_warm", prohibited)
+        fast.setattr(budget, "estimate", prohibited)
+        assert qatlib_main(["doctor", "--project", str(project), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    cache_report = result["cache"]
+    assert result["schema"] == result["schema_version"] == 1
+    assert cache_report == result["data"]["cache"]
+    assert cache_report["verification_mode"] == "fast"
+    assert "--verify-cache" in cache_report["verification_note"]
+    assert cache_report["counts_complete"] is False
+    assert 0 < cache_report["output_mappings"] < doctor.DIRECTORY_ENTRY_LIMIT
+    assert "invalid_output_mapping" not in findings(result)
+    assert result["plan"]["status"] == "skipped"
+
+    assert qatlib_main(["doctor", "--project", str(project), "--json", "--verify-cache"]) == 0
+    full = json.loads(capsys.readouterr().out)
+    assert full["cache"]["verification_mode"] == "full"
+    assert full["cache"]["output_mappings"] == doctor.DIRECTORY_ENTRY_LIMIT + 1
+    assert findings(full)["invalid_output_mapping"]["count"] == doctor.DIRECTORY_ENTRY_LIMIT + 1
+
+
 def test_doctor_reports_unregistered_revision_even_with_other_package_outputs(setup, capsys):
     project, _, cache = setup
     revision = "a" * 40
@@ -182,7 +314,8 @@ def test_doctor_cache_distinguishes_missing_server_descriptor_from_missing_blob(
     mapping(cache, 6, {"m": False, "o": ["0000000000000004.olean"]})
     mapping(cache, 7, {"m": False, "o": ["../../escape"]})
     write(cache / "outputs/Example/0000000000000008.json", "{")
-    result = report(project, capsys)
+    result = report(project, capsys, verify_cache=True)
+    assert result["cache"]["verification_mode"] == "full"
     issues = findings(result)
     assert issues["missing_server_olean_descriptor"]["message"].startswith(doctor.NO_SERVER_OLEAN)
     assert issues["missing_server_olean_descriptor"]["examples"][0] == str(partial)
@@ -191,7 +324,7 @@ def test_doctor_cache_distinguishes_missing_server_descriptor_from_missing_blob(
     for code in ("missing_olean_descriptor", "missing_cache_olean", "invalid_artifact_descriptor",
                  "invalid_output_mapping"):
         assert issues[code]["count"] == 1
-    assert main(["--project", str(project), "doctor"]) == 0
+    assert main(["--project", str(project), "doctor", "--verify-cache"]) == 0
     human = capsys.readouterr().out
     assert doctor.NO_SERVER_OLEAN in human
     assert "hardlink eligible with copy fallback" in human
@@ -205,7 +338,7 @@ def test_doctor_clean_cache_with_legacy_module_flag_inference(setup, capsys):
     mapping(cache, 1, {"o": [BASE, SERVER]})
     mapping(cache, 2, {"ltar": ARCHIVE})
     write(cache / "outputs/Example/0000000000000003.json", json.dumps(ARCHIVE))
-    result = report(project, capsys)
+    result = report(project, capsys, verify_cache=True)
     assert result["status"] == "ok"
     assert result["findings"] == []
 
@@ -224,7 +357,7 @@ def test_doctor_detects_partial_local_modules_without_flagging_legacy_or_unbuilt
     write(build / "Empty.olean", "")
     write(cache / "artifacts" / BASE, "olean")
     mapping(cache, 1, {"o": [BASE]})
-    result = report(project, capsys)
+    result = report(project, capsys, verify_cache=True)
     issues = findings(result)
     assert issues["missing_local_server_olean"]["examples"] == [str(build / "Partial.olean.server")]
     assert issues["missing_local_server_olean"]["message"].startswith(doctor.NO_SERVER_OLEAN)

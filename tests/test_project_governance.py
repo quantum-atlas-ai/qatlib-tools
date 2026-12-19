@@ -36,7 +36,7 @@ def test_lake_and_personal_config_are_independent(tmp_path):
     assert config.metadata["tests"] == "Checks"
     assert config.source_roots == ("src/Algebra", "test/strict/Checks")
     assert config.local_pool_mib == 8192
-    assert config.sources["local_pool_mib"].endswith(".qatlib/env.toml")
+    assert config.sources["local_pool_mib"] == f"user:{home / '.qatlib/env.toml'}"
     assert libraries(tmp_path)[1].src_dir == Path("test/strict")
 
 
@@ -195,8 +195,8 @@ def test_docs_reads_the_unique_root_readme(capsys):
     assert Path(capsys.readouterr().out.strip()) == root / "README.md"
     site_outputs = tuple(root / "site" / name for name in
                          ("node_modules", "src", ".vitepress/dist", ".vitepress/cache"))
-    readmes = [path for path in root.rglob("README.md") if not any(
+    readmes = {path for path in root.rglob("README.md") if not any(
         part in {".git", ".venv", "dist", "build", ".pytest_cache"}
         or part.startswith(".wheel-venv") for part in path.relative_to(root).parts)
-        and not any(path.is_relative_to(directory) for directory in site_outputs)]
-    assert readmes == [root / "README.md"]
+        and not any(path.is_relative_to(directory) for directory in site_outputs)}
+    assert readmes == {root / "README.md", root / "docs/adr/README.md", root / "docs/en/adr/README.md"}

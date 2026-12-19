@@ -63,28 +63,18 @@ def test_curlrc_uses_explicit_utf8_and_lf(tmp_path, monkeypatch):
     assert observed == [{"encoding": "utf-8", "newline": "\n"}]
 
 
-def test_artifact_listing_is_utf8_lf_and_preserves_unicode_paths(tmp_path, monkeypatch):
-    (tmp_path / ".lake").mkdir()
+def test_artifact_verification_preserves_unicode_paths_without_lean(tmp_path, monkeypatch):
     paths = {}
     for index, name in enumerate(("缓存 甲.art", "café β.art")):
         path = tmp_path / name
-        path.write_bytes(f"artifact-{index}".encode())
-        paths[f"{index:016x}.art"] = path
-    observed = []
-    write = Path.write_text
-    def record(path, data, **kwargs):
-        if path.name == "artifacts.txt":
-            observed.append(kwargs)
-        return write(path, data, **kwargs)
-    monkeypatch.setattr(Path, "write_text", record)
-    def native_hash(repo, env, command, **kwargs):
-        raw = Path(env["QATLIB_ARTIFACT_AUDIT_LIST"]).read_bytes()
-        assert b"\r" not in raw and raw.decode("utf-8").splitlines() == [str(p) for p in paths.values()]
-        return "0000000000000000\n0000000000000001\n"
-    monkeypatch.setattr(r2_cache, "_run", native_hash)
+        data = f"artifact-{index}".encode()
+        path.write_bytes(data)
+        paths[f"{r2_cache._lake_byte_hash(data)}.art"] = path
+    launch = Mock(side_effect=AssertionError("artifact validation launched a child"))
+    monkeypatch.setattr(r2_cache, "_run", launch)
     assert r2_cache._verify_artifact_hashes(tmp_path, paths, {}) == {
         name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths.items()}
-    assert observed == [{"encoding": "utf-8", "newline": "\n"}]
+    launch.assert_not_called()
 
 
 def test_psutil_reads_real_host_totals_without_proc(tmp_path, monkeypatch):

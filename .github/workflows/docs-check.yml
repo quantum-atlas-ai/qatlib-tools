@@ -2,6 +2,12 @@ name: Documentation checks
 
 on:
   pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -9,7 +15,14 @@ permissions:
 jobs:
   build:
     name: VitePress (clean URLs ${{ matrix.clean-urls }})
-    runs-on: ${{ fromJSON(vars.QATLIB_TOOLS_TEST_RUNNERS || '["ubuntu-latest"]') }}
+    # Keep runner selection independent of mutable repository variables.
+    runs-on: >-
+      ${{ fromJSON(github.repository == 'quantum-atlas-ai/qatlib-tools-staging'
+      && github.event.repository.private
+      && !github.event.repository.fork
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && '["self-hosted","Linux","X64","qatlas-tools-staging"]'
+      || '["ubuntu-latest"]') }}
     strategy:
       matrix:
         clean-urls: ['true', 'false']
@@ -21,21 +34,38 @@ jobs:
       VITEPRESS_CLEAN_URLS: ${{ matrix.clean-urls }}
     steps:
       - uses: actions/checkout@v4
+        # Let Git abandon a stalled HTTP transfer while checkout can still retry it.
+        timeout-minutes: 5
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1'
+          GIT_HTTP_LOW_SPEED_TIME: '45'
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
-        if: runner.environment == 'github-hosted'
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           cache-dependency-path: site/package-lock.json
+      - name: Exercise the published verification request
+        if: matrix.clean-urls == 'true'
+        run: PYTHONPATH=../src python3 ../tests/test_verifier_examples.py
       - name: Check Node and npm
         run: node --version && npm --version
       - run: npm ci
       - run: npm run docs:build
       - name: Check documentation outputs
         run: |
-          for path in index.html en/index.html docs/worktrees.html en/docs/worktrees.html \
-              qatlib-tools-social-preview.png sitemap.xml llms.txt; do
+          for path in index.html en/index.html cli.html en/cli.html skills.html en/skills.html \
+              cache-board.html en/cache-board.html docs/worktrees.html en/docs/worktrees.html \
+              docs/verifier.html en/docs/verifier.html \
+              glossary.html en/glossary.html docs/adr/index.html \
+              en/docs/adr/index.html qatlib-tools-social-preview.png \
+              quantumatlas-emblem-light.svg quantumatlas-emblem-dark.svg sitemap.xml llms.txt; do
             test -s "src/.vitepress/dist/$path"
+          done
+          for adr in ../docs/adr/[0-9][0-9][0-9][0-9]-*.md; do
+            page="$(basename "$adr" .md).html"
+            test -s "src/.vitepress/dist/docs/adr/$page"
+            test -s "src/.vitepress/dist/en/docs/adr/$page"
           done

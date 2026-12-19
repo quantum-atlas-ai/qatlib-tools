@@ -1,8 +1,7 @@
 """Cache selection, build requirements, and CI environment isolation."""
 
-from contextlib import nullcontext
-
 import tests._bootstrap as _bootstrap  # noqa: F401
+from contextlib import nullcontext
 import hashlib
 import importlib.util
 import json
@@ -15,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from tests._git_fixture import snapshot
+from tests._toolchain_fixture import toolchain_env
 
 ENV_DIR = Path(__file__).resolve().parents[3] / "src/qatlib_env"
 sys.path.insert(0, str(ENV_DIR))
@@ -27,7 +27,7 @@ class CITests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
 
     def test_candidates_prefer_revision_then_input_tree_then_nearest_ancestor(self):
         for expected, hit, calls in [("exact", "head.jsonl", 1), ("exact", "inputs/tree.jsonl", 2),
@@ -44,7 +44,7 @@ class CITests(unittest.TestCase):
         candidate = self.root / "candidate.jsonl"
         candidate.write_text('"2026-03-17"\n')
         self.assertFalse(ci.manifest_is_usable(candidate))
-        candidate.write_text('"2026-03-17"\n["hash", "artifact.ltar"]\n')
+        candidate.write_text('"2026-03-17"\n["0000000000000001", "0123456789abcdef.ltar"]\n')
         self.assertTrue(ci.manifest_is_usable(candidate))
 
     def test_official_toolchain_directory_encoding(self):
@@ -81,12 +81,12 @@ class CITests(unittest.TestCase):
         dev = self.root / "dev"
         (dev / "python/dev_metadata").mkdir(parents=True)
         (dev / "python/dev_metadata/check_source_imports.py").write_text("# checker\n")
-        self.assertIn("dev_metadata/check_source_imports.py", str(ci.source_import_gate(dev)))
+        self.assertEqual(Path(ci.source_import_gate(dev)[2]).parent.name, "dev_metadata")
 
         secondary = self.root / "secondary"
         (secondary / "python/secondary_ops").mkdir(parents=True)
         (secondary / "python/secondary_ops/check_source_imports.py").write_text("# checker\n")
-        self.assertIn("secondary_ops/check_source_imports.py", str(ci.source_import_gate(secondary)))
+        self.assertEqual(Path(ci.source_import_gate(secondary)[2]).parent.name, "secondary_ops")
 
     def test_lint_runs_source_import_gate_before_other_checks(self):
         project = self.root / "secondary"
@@ -98,32 +98,41 @@ class CITests(unittest.TestCase):
              patch.object(ci.workspace, "package_name", return_value="secondary_package"), \
              patch.object(ci.shutil, "which", return_value=None):
             ci.lint(project, {})
-        self.assertIn("secondary_ops/check_source_imports.py", str(commands[0]))
+        self.assertEqual(Path(commands[0][2]), project / "python/secondary_ops/check_source_imports.py")
         self.assertEqual(commands[1], ["git", "diff", "--check"])
 
     def test_only_exact_success_skips_build(self):
+        installed = toolchain_env(self.root, self.root / "elan")
         output = self.root / ".lake/outputs.jsonl"
         output.parent.mkdir()
         candidate = self.root / "candidate.jsonl"
-        candidate.write_text('header\n["hash", "artifact.ltar"]\n')
-        def build(*args, **kwargs):
-            output.write_text("new build\n")
-        for kind, probe_rc, expected_builds in [("exact", 0, 0), ("exact", 1, 1), ("ancestor", 0, 1), ("none", 0, 1)]:
+        candidate.write_text('"2026-03-17"\n["0000000000000001", "0123456789abcdef.ltar"]\n')
+        for kind, probe_rc, expected_builds in [("exact", 0, 0), ("exact", 3, 1), ("ancestor", 0, 1), ("none", 0, 1)]:
             summary = self.root / ("summary-" + kind + str(probe_rc))
-            with patch.object(ci.supervisor, "run", return_value=subprocess.CompletedProcess([], probe_rc)) as probe, \
-                 patch.object(ci.workspace, "run", side_effect=build) as command, \
+            def child(command, **kwargs):
+                if "--no-build" in command:
+                    if probe_rc:
+                        raise subprocess.CalledProcessError(probe_rc, command)
+                else:
+                    output.write_text('"2026-03-17"\n')
+                return subprocess.CompletedProcess(command, 0)
+            with patch.object(ci.supervisor, "run", side_effect=child) as command, \
+                 patch.object(ci.workspace, "_admit", return_value={"reasons": []}), \
+                 patch.object(ci.workspace, "command_runtime_environment", side_effect=lambda p, e, a: e), \
+                 patch.object(ci.workspace, "_backend_command", side_effect=lambda a, *args, **kw: a), \
+                 patch.object(ci.workspace, "_pool_scope", return_value=nullcontext()) as lease, \
                  patch.object(ci, "restore_ltars") as restore:
-                ci.compile_targets(self.root, {"LAKE_CACHE_DIR": str(self.root / "cache"),
+                ci.compile_targets(self.root, {**installed, "LAKE_CACHE_DIR": str(self.root / "cache"),
                                                "GITHUB_STEP_SUMMARY": str(summary)}, ["Library"], kind, candidate)
             timings = summary.read_text(encoding="utf-8")
             result = ("rejected" if probe_rc else "verified") if kind == "exact" else "skipped"
             self.assertIn(f"cache_kind={kind} · result={result}", timings)
             self.assertEqual("fallback-build" in timings, bool(expected_builds))
-            self.assertEqual(command.call_count, expected_builds)
+            self.assertEqual(command.call_count, expected_builds + int(kind == "exact"))
             restore.assert_not_called()
-            self.assertEqual(probe.call_count, int(kind == "exact"))
+            self.assertEqual(lease.call_count, command.call_count)
             if expected_builds:
-                self.assertEqual(command.call_args.args[0], ["lake", "--fail-fast", "build", "Library", "-o", ".lake/outputs.jsonl"])
+                self.assertEqual(command.call_args.args[0][1:], ["--fail-fast", "build", "Library", "-o", ".lake/outputs.jsonl"])
             else:
                 self.assertEqual(output.read_bytes(), candidate.read_bytes())
 
@@ -142,9 +151,9 @@ class CITests(unittest.TestCase):
         archive.write_bytes(b"archive")
         trace = build / "lib/lean/Library/Module.trace"
         trace.parent.mkdir(parents=True)
-        trace.write_text('{"depHash":"input-hash"}')
+        trace.write_text('{"depHash":"0000000000000001"}')
         candidate = self.root / "candidate.jsonl"
-        candidate.write_text('header\n["input-hash", "0123456789abcdef.ltar"]\n')
+        candidate.write_text('"2026-03-17"\n["0000000000000001", "0123456789abcdef.ltar"]\n')
         ci.restore_ltars(candidate, cache, build)
         self.assertTrue(os.path.samefile(archive, build / "ir/Library/Module.ltar"))
 
@@ -170,7 +179,7 @@ class CITests(unittest.TestCase):
         build = self.root / ".lake/build"
         trace = build / "lib/lean/Root/Module.trace"
         trace.parent.mkdir(parents=True)
-        trace.write_text(json.dumps({"depHash": "module-input"}))
+        trace.write_text(json.dumps({"depHash": "0000000000000001"}))
         trace.with_suffix(".olean").write_bytes(b"current olean")
         cache = self.root / "cache"
         current, previous = "0123456789abcdef.ltar", "123456789abcdef0.ltar"
@@ -179,18 +188,18 @@ class CITests(unittest.TestCase):
         (artifacts / current).write_bytes(b"current archive")
         (artifacts / previous).write_bytes(b"previous archive")
         for scope, descriptor in [("Root", current), ("Dependency", previous)]:
-            record = cache / "outputs" / scope / "module-input.json"
+            record = cache / "outputs" / scope / "0000000000000001.json"
             record.parent.mkdir(parents=True)
             record.write_text(json.dumps({"data": {"l": descriptor, "m": True}}))
 
         candidate = self.root / "candidate.jsonl"
-        candidate.write_text(f'"2026-03-17"\n["module-input","{previous}"]\n')
+        candidate.write_text(f'"2026-03-17"\n["0000000000000001","{previous}"]\n')
         output = self.root / ".lake/outputs.jsonl"
         for inherited in (False, True):
             output.write_text(candidate.read_text() if inherited else '"2026-03-17"\n')
             count = ci.complete_outputs_manifest(self.root, output, cache, candidate, inherited_output=inherited)
             self.assertEqual(count, 1)
-            self.assertEqual(output.read_text().splitlines()[1], f'["module-input","{current}"]')
+            self.assertEqual(output.read_text().splitlines()[1], f'["0000000000000001","{current}"]')
 
         # A local archive whose hash differs from the restored mapping must be
         # written under its own address.
@@ -201,7 +210,7 @@ class CITests(unittest.TestCase):
         archive.with_suffix(".ltar.hash").write_text(rebuilt)
         output.write_text(candidate.read_text())
         self.assertEqual(ci.complete_outputs_manifest(self.root, output, cache, candidate, inherited_output=True), 1)
-        self.assertEqual(output.read_text().splitlines()[1], f'["module-input","{rebuilt}.ltar"]')
+        self.assertEqual(output.read_text().splitlines()[1], f'["0000000000000001","{rebuilt}.ltar"]')
         self.assertTrue(os.path.samefile(archive, artifacts / (rebuilt + ".ltar")))
         self.assertEqual((artifacts / previous).read_bytes(), b"previous archive")
 
@@ -216,29 +225,6 @@ class CITests(unittest.TestCase):
         output.write_text('"2026-03-17"\n')
         self.assertEqual(ci.complete_outputs_manifest(self.root, output, self.root / "cache"), 0)
         self.assertEqual(output.read_text(), '"2026-03-17"\n')
-
-    def test_root_cache_recovery_keeps_locked_dependency_restoration(self):
-        from qatlib_env import checkpoint, prepare
-
-        project = self.root
-        dependency = project / ".lake/packages/Dependency"
-        dependency.mkdir(parents=True)
-        for root, package in ((project, "Root"), (dependency, "Dependency")):
-            (root / "lakefile.toml").write_text(f'name = "{package}"\n')
-        (project / "lake-manifest.json").write_text('{"packages":[{"name":"Dependency"}]}')
-        env = {"LAKE_CACHE_DIR": str(project / "cache"), "QATLIB_SKIP_ROOT_CACHE": "1"}
-        with patch.object(prepare.workspace, "git_head", return_value="frozen"), \
-             patch.object(prepare.workspace, "cache_lock", return_value=nullcontext()), \
-             patch.object(prepare.workspace, "resolve_dependencies"), \
-             patch.object(prepare, "restore_repository", return_value="revision") as restore, \
-             patch.object(prepare, "enforce_cold_limit", return_value=1), \
-             patch.object(checkpoint, "restore") as checkpoint_restore:
-            outcome = prepare.prepare(project, env)
-            ordinary = prepare.identity(project, {"LAKE_CACHE_DIR": env["LAKE_CACHE_DIR"]})
-        restore.assert_called_once_with(project, dependency, unittest.mock.ANY)
-        checkpoint_restore.assert_not_called()
-        self.assertEqual(outcome["repositories"], {"Dependency": "revision"})
-        self.assertNotEqual(outcome["identity"], ordinary)
 
     def test_delta_uses_all_current_entries_but_removes_prior_rows(self):
         output, candidate = self.root / "output", self.root / "candidate"
@@ -360,6 +346,7 @@ class CITests(unittest.TestCase):
                  patch("qatlib_env.prepare.prepare"), \
                  patch.object(ci.workspace, "ensure_pkg_mirror"), \
                  patch.object(ci.workspace, "cache_lock", return_value=ci.nullcontext()), \
+                 patch.object(ci.workspace, "admitted_gate", return_value=ci.nullcontext()), \
                  patch.object(ci.workspace, "package_name", return_value="secondary_package"), \
                  patch.object(ci, "profile", return_value=("Library", ["Library"], "repo")), \
                  patch.object(ci.workspace, "run", side_effect=run), \
@@ -373,7 +360,7 @@ class CITests(unittest.TestCase):
                 self.assertFalse(any(gate in str(command) for command in commands),
                                  (gate, commands))
 
-    def test_build_runs_source_import_gate_before_cache_restore(self):
+    def test_build_runs_source_import_gate_after_cache_restore(self):
         project = self.root / "qatlas-shared-extension"
         project.mkdir()
         checker = project / "python/secondary_ops/check_source_imports.py"
@@ -395,15 +382,16 @@ class CITests(unittest.TestCase):
              patch("qatlib_env.prepare.prepare", side_effect=lambda *a, **kw: commands.append(["prepare"])) as prepare, \
              patch.object(ci.workspace, "ensure_pkg_mirror"), \
              patch.object(ci.workspace, "cache_lock", return_value=ci.nullcontext()), \
+             patch.object(ci.workspace, "admitted_gate", return_value=ci.nullcontext()), \
              patch.object(ci.workspace, "package_name", return_value="secondary_package"), \
              patch.object(ci, "profile", return_value=("Library", ["Library"], "repo")), \
              patch.object(ci.workspace, "run", side_effect=run), \
              patch.object(ci, "input_tree", side_effect=stop_after_cache):
             with self.assertRaises(StopBuild):
                 ci.build(project, {})
-        self.assertIn("secondary_ops/check_source_imports.py", str(commands[0]))
-        self.assertEqual(commands[1], ["prepare"])
-        prepare.assert_called_once_with(project, environment)
+        self.assertEqual(commands[0], ["prepare"])
+        self.assertEqual(Path(commands[1][2]), checker)
+        prepare.assert_called_once_with(project, environment, account=False)
 
 
 if __name__ == "__main__":

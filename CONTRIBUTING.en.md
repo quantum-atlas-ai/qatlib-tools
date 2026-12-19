@@ -1,42 +1,38 @@
 # Contributing
 
-Before changing a shared tool, check which version the projects that call it have locked, and how they call it. Each command does one job so it can be combined with the others. Rules and acceptance criteria for a project stay in that project.
+Before changing a shared tool, check which version downstream projects lock and how they invoke it. Keep each command focused on one contract so it composes cleanly with native tools. Project-specific gates and conventions stay in each downstream repository.
 
-The design principles and the human-review agreement are in [DESIGN.en.md](DESIGN.en.md). A change to a protected block, its markers, or `docs/design/human-contracts.sha256` starts as a draft and follows the process in that file.
+Before proposing a change, consult the [glossary](GLOSSARY.en.md) and accepted [architecture decision records](docs/en/adr/README.md). Material changes to repository principles require maintainer agreement and a new ADR stating what it supersedes.
 
 <a id="self-test"></a>
 
 ## Local self-test matching CI
 
-The working directory is the root of a checkout of this tools repository. Use Python 3.12. The order matches the `test` job in `.github/workflows/ci.yml`. CI appends `--draft` to the contract script for a draft pull request. When you are about to mark the pull request ready, run the check locally without `--draft`.
+Use Python 3.12 from the checkout root of this repository. The sequence matches the `test` job in `.github/workflows/ci.yml`:
+
+The first sync installs locked dependencies, including Hatchling’s editable build helper `editables`. An empty cache may require access to PyPI. The second sync uses the verified environment for this project only and runs offline. CI still builds the sdist and wheel and tests the wheel in a separate environment.
 
 ```bash
-uv run --no-project python scripts/check_human_contracts.py
+export UV_PYTHON=3.12
 uv lock --check
-uv build
-uv run --with pytest --with hatchling --with jsonschema pytest -q -rs
-uv venv --python 3.12 .wheel-venv-ci
-uv pip install --python .wheel-venv-ci/bin/python dist/*.whl
-.wheel-venv-ci/bin/qatlib-env --help
-.wheel-venv-ci/bin/qatlib-env exec --help
-.wheel-venv-ci/bin/qatlib-env promotion merge-bibliography --help
-.wheel-venv-ci/bin/qatlib-env docs > .wheel-venv-ci/manual.md
-cmp README.md .wheel-venv-ci/manual.md
-.wheel-venv-ci/bin/qatlib-forge --help
-.wheel-venv-ci/bin/qatlib-retrieve --help
-.wheel-venv-ci/bin/python -m qatlib_search --help
-.wheel-venv-ci/bin/python -m qatlib_env.ci --help
+uv sync --locked --no-install-project
+uv sync --locked --no-build-isolation-package qatlib --offline
+uv build --no-build-isolation --python .venv/bin/python --offline
+uv run --no-sync python -m pytest -q -rs
+version=$(uv run --no-sync cz version --project)
+uv run --no-sync python scripts/smoke_wheel.py "dist/qatlib-${version}-py3-none-any.whl" \
+  --version "$version" --workdir .wheel-venv-ci
 ```
 
-On success, every command exits 0. `cmp` prints nothing, so the manual installed in the clean environment has the same bytes as the current `README.md`. Each line of `qatlib-env docs --list` is a topic name under `docs/`. To spot-check one topic, substitute its name:
+On success, every command exits 0. `scripts/smoke_wheel.py` installs the wheel in a clean virtual environment, verifies that only the single `qatlib` entry point is installed, checks `--version` and `--help`, confirms `qatlib docs` matches `README.md` and `docs/` byte-for-byte, and verifies that `qatlib docs --skill-path` resolves to the packaged `skills/qatlib/SKILL.md`. You can spot-check any topic directly:
 
 ```bash
-.wheel-venv-ci/bin/qatlib-env docs quickstart | cmp docs/quickstart.md -
+qatlib docs quickstart | cmp docs/quickstart.md -
 ```
 
-`cmp` again prints nothing. The site build is not part of `ci.yml`. When Pages deploys is described in [GitHub workflows](docs/en/github-ci.md).
+`.github/workflows/ci.yml` also runs the native Windows unit test suite (`Native Windows unit tests` on `windows-latest`) and smoke-tests the same wheel on Linux Python 3.11, Windows, and macOS. VitePress builds run in `.github/workflows/docs-check.yml` with clean URLs enabled and disabled; Pages deployment rules are documented in [GitHub workflows](docs/en/github-ci.md).
 
-Without `uv` on the machine, build and test inside a separate virtual environment. This set does not include `uv lock --check` or the `uv venv` smoke test above, so it is not CI. Run the previous set once `uv` is available:
+Without `uv`, build and test in a separate virtual environment (this omits `uv lock --check` and the wheel smoke script, so run the `uv` sequence once available):
 
 ```bash
 python3.12 -m venv .venv
@@ -45,8 +41,12 @@ python3.12 -m venv .venv
 .venv/bin/python -m pytest -q -rs --ignore=tests/migrated_dev/test_migrated_dev_smoke_packages.py
 ```
 
-Build before the tests, so the wheel under `dist/` that the tests read comes from this worktree.
+Build before running pytest so wheel-inspection tests read the distribution built from the current worktree.
 
-The public hygiene check recognizes common credentials and personal absolute paths. Extra denied terms go in `QATLIB_HYGIENE_DENYLIST`, one per line, compared without case.
+The public hygiene check flags credentials and personal absolute paths. Pass extra case-insensitive terms via `QATLIB_HYGIENE_DENYLIST` (one per line) and check staged content before committing:
 
-Opening a draft, writing the verification record, and comparing the current head are in [Pull requests](docs/en/pull-requests.md).
+```bash
+QATLIB_HYGIENE_STAGED=1 uv run --no-sync pytest -q tests/test_public_hygiene.py
+```
+
+Opening a draft, recording verification results, and checking the exact head SHA are covered in [Pull requests](docs/en/pull-requests.md).

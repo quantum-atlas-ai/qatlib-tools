@@ -1,0 +1,12 @@
+schema = 1
+extends = $extends
+$metadata$root_cache
+[defaults]
+profile = "local"
+
+[profiles.local]
+cache_mode = "$cache_mode"
+$targets
+[prepare.hook]
+profile = "local"
+offline = true

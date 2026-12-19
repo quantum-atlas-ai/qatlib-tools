@@ -13,8 +13,8 @@ class LibraryConflictsTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.source = Path(self.temporary.name) / 'source'
-        self.public = Path(self.temporary.name) / 'public'
+        root = Path(self.temporary.name).resolve()
+        self.source, self.public = root / 'source', root / 'public'
         for repo, library in ((self.source, 'Work'), (self.public, 'Published')):
             (repo / library).mkdir(parents=True)
             (repo / 'lakefile.toml').write_text(

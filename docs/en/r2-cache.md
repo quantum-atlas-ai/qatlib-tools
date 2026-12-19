@@ -7,7 +7,7 @@ GitHub Actions caches are scoped to a repository. Within that repository, branch
 1. In Cloudflare, open **R2 Object Storage**, choose **Create bucket**, and create a bucket such as `lean-cache` for artifacts cleared for public distribution. Keep private artifacts in a separate bucket. Review generated HTML, manifests, and archives for unpublished content, private source links, local paths, and credentials before upload.
 2. In the bucket's **Settings → Custom Domains**, connect a hostname in your Cloudflare account, such as `cache.example.com`. Configure caching for immutable objects. Give mutable aliases such as `latest.json` short lifetimes or bypass caching for them. The public development URL is suitable for a quick probe. [R2 public buckets](https://developers.cloudflare.com/r2/buckets/public-buckets/)
 3. In R2's **Manage API Tokens**, create an **Object Read & Write** token limited to this bucket. Save its access key ID and secret access key in a GitHub Actions environment restricted to the protected producer branch. The S3 endpoint is `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`, including the bucket in Lake's endpoint paths. The public hostname serves anonymous GETs. [R2 authentication](https://developers.cloudflare.com/r2/api/tokens/)
-4. Commit the endpoint configuration below as `lake-cache.toml`. Set `LAKE_CONFIG` to its absolute path for native Lake. In a trusted upload step only, inject the S3 pair as `LAKE_CACHE_KEY` (`<access-key-id>:<secret-access-key>`) for native Lake or the dedicated package variable for `qatlib-env`. Keep PR jobs and public Pages jobs free of R2 write credentials. GitHub's Pages deployment permission is independent of bucket access.
+4. Commit the endpoint configuration below as `lake-cache.toml`. Set `LAKE_CONFIG` to its absolute path for native Lake. In a trusted upload step only, inject the S3 pair as `LAKE_CACHE_KEY` (`<access-key-id>:<secret-access-key>`) for native Lake or the dedicated package variable for `qatlib cache publish`. Keep PR jobs and public Pages jobs free of R2 write credentials. GitHub's Pages deployment permission is independent of bucket access.
 
 ```toml
 cache.defaultService = "r2-read"
@@ -104,13 +104,21 @@ jobs:
         run: lake test
 ```
 
-## Managed CI consumer
+## Managed CI consumer & documentation snapshots
 
-Set the repository profile in `qatlib-env.toml` so both histories resolve the same namespace. Set `tests` if the project has an additional build target for its test driver. Commit the same Lake read service on both sides. The example pins the CLI to v0.3.0, which must be available before using this workflow. The dedicated CI runner is authorized to compile on a cache miss, subject to its resource limits.
+Declare explicit inheritance and cache scope in `qatlib.toml` so separate Git histories query the same namespace (with optional `build_targets` and `lake_options` under `[profiles.ci]`). Commit the same read-only `lake-cache.toml` on both sides. Dedicated CI runners authorized to compile on misses still honor shared pool limits:
 
 ```toml
-library = "Qatlib"
-cache_repository = "quantum-atlas-ai/qatlib"
+schema = 1
+extends = ["builtin:qatlib"]
+
+[packages.Qatlib]
+repository = "https://github.com/quantum-atlas-ai/qatlib"
+cache_scope = "quantum-atlas-ai/qatlib"
+
+[profiles.ci]
+lake_options = ["-KCI"]
+build_targets = ["Qatlib"]
 ```
 
 ```yaml
@@ -137,33 +145,21 @@ jobs:
       - name: Install and build
         shell: bash
         run: |
-          uv tool install 'qatlib-tools @ git+https://github.com/quantum-atlas-ai/qatlib-tools.git@v0.3.0'
+          uv tool install 'qatlib @ git+https://github.com/quantum-atlas-ai/qatlib-tools.git@v0.3.0'
           export PATH="$(uv tool dir --bin):$PATH"
-          qatlib-env cache inspect --remote --json
-          qatlib-env ci build --allow-local-heavy
+          qatlib cache inspect --remote --json
+          qatlib prepare --profile ci --json
+          qatlib build --profile ci --allow-local-heavy --wait-admission 1200
 ```
 
-For a separate trusted producer, run the managed build on protected `main` with its package-scoped write key injected only in that job. Set `defaultUploadService` to the S3 service. A native producer can use `lake cache stage` / `put-staged` and a signed S3 PUT for the full manifest aliases after verification. Keep the producer's build and audit gates ahead of publication.
+- **Documentation snapshots (zero-Lean hosts)**: Pages or local docs builds can call `qatlib cache restore-docs --snapshot <ID> --source https://cache.example.com/docs --to ./doc-output --json` (or `--manifest path/to/manifest.json`) to verify SHA-256 and atomically restore `html` or `analysis` snapshots; a clean miss returns exit `69` (`status: "miss"`).
+- **Trusted publishing**: On protected `main`, after build and audit gates pass, inject the isolated write credential only into the publish job and run `qatlib cache publish --expect-head "$FULL_SHA" --json` (or native `lake cache stage` / `put-staged` + signed S3 PUT).
 
 ## Verify the handoff
 
 1. **Access.** Upload a harmless probe with the bucket-scoped identity. Run `curl -q -fsS https://cache.example.com/probe.txt` without credentials and compare the bytes. Try a credential-free PUT of a disposable object to the public hostname and confirm rejection.
-2. **Identity.** Run `qatlib-env cache inspect --json` in two clean checkouts with different SHAs and the same inputs. Compare `paths` and `input_tree`. For an explicit order repeat `--path` once per path. Also compare the document compatibility key and HTML fingerprint from the project's own scripts.
-3. **Lean.** Run `qatlib-env cache inspect --remote --json` on the consumer. The new revision can return `404` while the tree alias returns `200` with a positive `entry_count`. Then restore artifacts, verify `lake --no-build build Qatlib`, and run the kernel audit. After the trusted producer records the consumer SHA alias, verify that alias too.
-4. **Pages.** Confirm the exact archive restores and verifies before any Lean setup. Test a missing key, interrupted download, and bad digest separately. The missing key may take a credential-free local build path. Failed transport or verification should be visible as an error.
+2. **Identity.** Run `qatlib cache inspect --json` in two clean checkouts with different SHAs and the same inputs. Compare `paths` and `input_tree`. Also compare the document compatibility key and HTML fingerprint from the project's own scripts.
+3. **Lean.** Run `qatlib cache inspect --remote --json` on the consumer. The new revision can return `404` while the tree alias returns `200` with a positive `entry_count`. Then restore artifacts, verify `qatlib check <File.lean> --no-prepare` or `lake --no-build build Qatlib`, and run the kernel audit. After the trusted producer records the consumer SHA alias, verify that alias too.
+4. **Pages.** Use `qatlib cache restore-docs` to confirm the exact archive restores and verifies before any Lean setup. Test a missing key (`exit 69`), interrupted download, and bad digest separately. Missing snapshots may fall back to a credential-free local build; transport or digest failures must error visibly.
 
-`cache inspect` hashes committed `HEAD` objects. Its default path list comes from the checked-out profile, so run it from the matching clean checkout. `--remote` uses curl for anonymous GETs of both manifests and checks the Lake mapping structure. An HTTP `404` is a successful observation. Transport errors, unexpected HTTP statuses, and invalid manifests produce a nonzero exit status. Artifact validation requires a restore and build probe. See [stage timing and cache fallback](actions-timing.md) for the evidence to collect.
-
-### Native archives and local cold-module accounting
-
-Lake 4.35 revision manifests may map each input depHash to a complete
-`.ltar` even when the corresponding `.olean` has not been materialized
-inside a worktree. After exact locked dependency archives have passed
-native hash checks and their full mapping is registered, retain a local
-restoration receipt isolated by dependency commit and toolchain.
-Cold-module accounting only treats the dependency as warm if its receipt
-covers the complete source module count, every archive exists, and every
-registered depHash still points to the same archive. Old, ancestor,
-missing or drifted mappings are not reused. This receipt informs resource
-admission only; Lake still validates actual inputs, and Build, Lint and
-Axiom Audit remain unchanged.
+`cache inspect` hashes committed `HEAD` objects. Its default path list comes from the checked-out profile, so run it from the matching clean checkout. `--remote` sends anonymous GET requests to public cache endpoints. The JSON report sets `remote_access: "anonymous"`. Private R2 requires an authorized read-only cache configuration outside this command. For example, restore artifacts with the configured reader and run `qatlib check <File.lean> --no-prepare`. HTTP `400`, `401`, and `403` prompt you to check permissions or the public endpoint configuration. HTTP `404` records that the anonymous request found no manifest. Transport errors, unexpected HTTP statuses, and invalid manifests produce a nonzero exit status. Artifact validation requires a restore and build probe. See [stage timing and cache fallback](actions-timing.md) for the evidence to collect.

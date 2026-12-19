@@ -48,6 +48,6 @@ def test_current_source_import_gate_precedes_legacy_and_all_build_steps(tmp_path
     with patch.object(workspace, 'run') as run:
         workspace._check(tmp_path, {}, ['Consumer.Basic'])
     command = run.call_args_list[0].args[0]
-    assert any('consumer_lib/check_source_imports.py' in item for item in command)
+    assert Path(command[2]) == tmp_path / 'python/consumer_lib/check_source_imports.py'
     assert '--dependency-repo' in command
     assert run.call_args_list[1].args[0] == ['lake', 'lint']

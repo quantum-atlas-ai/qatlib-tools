@@ -1,8 +1,11 @@
 import json
+import subprocess
 
 import pytest
 
 from qatlib_search.lean_tools import main
+from qatlib_search.lookup import lookup
+from tests._git_fixture import snapshot
 
 
 @pytest.fixture
@@ -67,6 +70,28 @@ def test_module_lookup_and_text_output(source_project, capsys, monkeypatch):
     assert not output.err
     assert main(["retrieve", "--module", "Library", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["results"] == []
+
+
+def test_local_results_survive_missing_and_mismatched_locked_dependencies(source_project):
+    packages = source_project / ".lake/packages"
+    pins = []
+    for name in ("Aligned", "Stale"):
+        repository = packages / name
+        repository.mkdir(parents=True)
+        (repository / "lakefile.toml").write_text(f'name="{name}"\n[[lean_lib]]\nname="{name}"\n')
+        (repository / f"{name}.lean").write_text(f"def {name}.someValue := 1\n")
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        pin = snapshot(repository)
+        pins.append({"name": name, "rev": pin if name == "Aligned" else "a" * 40, "type": "git"})
+    pins += [{"name": "Absent", "rev": "b" * 40, "type": "git"}, {"name": "PathDep", "type": "path"}]
+    (source_project / "lake-manifest.json").write_text(json.dumps({"packages": pins}))
+    result = lookup(source_project, substring="someValue")
+    assert result["coverage"] == {"Aligned": "checked", "Stale": "mismatched",
+                                  "Absent": "missing", "PathDep": "unsupported"}
+    assert {row["fqn"] for row in result["results"]} == {
+        "Aligned.someValue", "Extra.someValue", "Outer.Inner.someValue"}
+    with pytest.raises(ValueError, match="Stale.*locked revision"):
+        lookup(source_project, substring="someValue", strict=True)
 
 
 @pytest.mark.parametrize("query", [[], ["--substring", ""], ["x", "--limit", "0"], ["x", "--substring", "y"]])

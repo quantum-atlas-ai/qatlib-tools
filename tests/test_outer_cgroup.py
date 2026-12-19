@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import sys
 
 from qatlib_env import workspace
 from qatlib_env.backends import linux
@@ -26,9 +27,9 @@ def service(tmp_path):
     return proc, root, parent, child
 
 
-def inspect(service, *, memory_mib=4096, cpu=2):
+def inspect(service, *, memory_mib=4096, cpu=2, check_headroom=True):
     proc, root, _, _ = service
-    return enclosing_cgroup_limits(memory_mib=memory_mib, cpu=cpu,
+    return enclosing_cgroup_limits(memory_mib=memory_mib, cpu=cpu, check_headroom=check_headroom,
                                    proc_root=proc, cgroup_root=root)
 
 
@@ -37,7 +38,8 @@ def test_service_protection_is_inherited_and_replaces_only_missing_user_scope(se
     assert result['memory_max'] == 12 * 1024**3
     assert result['memory_remaining'] == 10 * 1024**3
     assert result['cpu_quota'] == 4
-    with patch.object(linux, 'systemd_available', return_value=False), \
+    with patch.object(sys, 'platform', 'linux'), \
+         patch.object(linux, 'systemd_available', return_value=False), \
          patch.object(linux, 'enclosing_cgroup_limits', side_effect=lambda **kw: inspect(service, **kw)):
         command = ['lake', 'build']
         assert workspace._backend_command(command, {'QATLIB_JOBS': '1', 'QATLIB_LEAN_THREADS': '2'},
@@ -84,11 +86,16 @@ def test_unknown_or_unsafe_membership_cannot_grant_protection(service, membershi
     assert inspect(service) is None
 
 
-def test_symlink_escape_and_malformed_controller_fail_closed(service, tmp_path):
-    proc, root, parent, _ = service
-    (root / 'escape').symlink_to(tmp_path, target_is_directory=True)
+def test_symlink_escape_fails_closed(service, tmp_path):
+    proc, root, _, _ = service
+    from tests._links import make_symlink
+    make_symlink(root / 'escape', tmp_path, directory=True)
     (proc / 'self/cgroup').write_text('0::/escape')
     assert inspect(service) is None
+
+
+def test_malformed_controller_fails_closed(service):
+    proc, _, parent, _ = service
     (proc / 'self/cgroup').write_text('0::/system.slice/runner.service/child')
     (parent / 'cpu.max').write_text('broken')
     assert inspect(service) is None
@@ -98,10 +105,11 @@ def test_unbounded_developer_session_still_rejects_heavy_execution(service):
     _, _, parent, _ = service
     (parent / 'memory.max').write_text('max')
     (parent / 'cpu.max').write_text('max 100000')
-    with patch.object(linux, 'systemd_available', return_value=False), \
+    with patch.object(sys, "platform", "linux"), \
+         patch.object(linux, 'systemd_available', return_value=False), \
          patch.object(linux, 'enclosing_cgroup_limits', side_effect=lambda **kw: inspect(service, **kw)):
         with pytest.raises(ValueError, match='systemd'):
             workspace._backend_command(['lake', 'build'], {}, building=True, require_limits=True)
-    with pytest.raises(ValueError, match='controller'):
-        workspace._backend_command(['lake', 'build'], {'QATLIB_USE_SYSTEMD_SCOPE': '0'},
-                                   building=True, require_limits=True)
+        with pytest.raises(ValueError, match='controller'):
+            workspace._backend_command(['lake', 'build'], {'QATLIB_USE_SYSTEMD_SCOPE': '0'},
+                                       building=True, require_limits=True)

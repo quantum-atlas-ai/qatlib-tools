@@ -30,14 +30,14 @@ One documentation comment in `src/MyLib/Facts.lean` changed. The module argument
 ## Verification
 
 - Working directory: `mylib-facts-check`. Head: `<40-character SHA from git rev-parse HEAD>`.
-- `qatlib-env plan MyLib.Facts` — exit 0. `cold_or_rebuild_modules` was `<number>`. `reasons` was `<an empty array or the codes you saw>`.
-- `qatlib-env prepare` — exit 0.
-- `qatlib-env run -- lake build MyLib.Facts` — exit 0.
-- `qatlib-env run -- lake --no-build lean src/MyLib/Facts.lean` — exit 0.
-- Not run: a repository-wide `lake build`.
+- `qatlib doctor --json` — exit 0, confirming toolchain, host capability, and current prepare receipt.
+- `qatlib prepare --json` — exit 0, `cold_modules` was `<number>`.
+- `qatlib build MyLib.Facts --no-prepare --json` — exit 0.
+- `qatlib check src/MyLib/Facts.lean --no-prepare --json` — exit 0.
+- Not run: a repository-wide `qatlib build`.
 ````
 
-On success, `gh pr view --json number,isDraft,url` shows `isDraft` as `true`, and `url` opens in a browser. A draft still triggers `CI / test` in this tools repository. Whether a downstream Lean repository skips an expensive build is decided by that repository's workflow. The two cases are separated in [GitHub workflows](github-ci.md).
+On success, `gh pr view --json number,isDraft,url` shows `isDraft` as `true`, and `url` opens in a browser. When working inside an Orca worktree, attach the PR URL to the workspace (`orca reference add <PR_URL>`) so reviewers and agents track checks against the same PR. A draft still triggers `CI / test` and `Native Windows unit tests` in this tools repository. Whether a downstream Lean repository skips an expensive build is decided by that repository's workflow. The two cases are separated in [GitHub workflows](github-ci.md).
 
 Gitea marks a draft with a title prefix, and the create command may not be `gh`. If the first pull request is on Gitea, read the [platform differences on the review page](forge.md#gitea) first.
 
@@ -58,9 +58,9 @@ gh pr checks
 | Queued or in progress | There is no conclusion yet |
 | `skipped` | The workflow started, and this job was skipped by a condition. Skipped is not passed |
 | Success | That job passed on this head. Copy the job URL and the head SHA into the verification record |
-| No run for that workflow | It may not have been triggered. `ci.yml` in this tools repository has no path filter, so a documentation change still runs `CI / test`. `docs.yml` does not build Pages on a pull request |
+| No run for that workflow | It may not have been triggered. `ci.yml` in this tools repository has no path filter, so a documentation change still runs `CI / test` and `Native Windows unit tests`. `docs.yml` does not build Pages on a pull request |
 
-An exit code of 0 from `gh pr checks` means the command retrieved the results. Whether a job passed is the conclusion on each line. To summarize by job name, use `qatlib-forge pr checks <number> --expected-head <40-character SHA>`. That command also only retrieves; the returned states say whether the jobs passed. The fields, and the difference between skipped and queued, are in [Reviewing concurrent commits](forge.md#ci).
+An exit code of 0 from `gh pr checks` means the command retrieved the results. Whether a job passed is the conclusion on each line. To summarize by job name with exact head-SHA guarding, use `qatlib pr checks <PR number or URL> --expect-head <40-character SHA> --json`. That command also only retrieves; the returned states say whether the jobs passed. The fields, and the difference between skipped and queued, are in [Reviewing concurrent commits](forge.md#ci).
 
 ## Mark it ready when the record is complete
 
@@ -72,6 +72,6 @@ gh pr ready
 
 On success, `gh pr view --json isDraft,headRefOid` shows `isDraft` as `false`, and `headRefOid` is still the SHA you compared.
 
-A change to the protected design text in `DESIGN.md` stays a draft and follows the human-review agreement in [DESIGN.en.md](../../DESIGN.en.md). Locally, run `python3 scripts/check_human_contracts.py`. While the digest is unapproved, the script prints the pending digest and exits nonzero. To see the candidate digest on a draft, add `--draft`. That gate is in the contributing guide. An ordinary documentation edit on this page does not need it.
+When reviewing a change to a shared tool, consult the [glossary](../../GLOSSARY.en.md) and accepted [architecture decision records](adr/README.md). Maintainers review changes to core principles, and the new ADR identifies the decision it supersedes.
 
 Merging, reusing a conclusion from another head, and deleting a branch belong to the reviewer. See [Reviewing concurrent commits](forge.md).
