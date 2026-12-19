@@ -1,6 +1,4 @@
-"""Module entry point for qatlib-retrieve."""
-from .retrieve import main
+"""Compatibility import for qatlib 0.4.x."""
+from qatlib._compat import redirect
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
+redirect(__name__, "qatlib.retrieve.__main__")

@@ -1,25 +1,33 @@
 # Install Qatlib Tools
 
-Have Git, Python 3.11+, and enough disk space for the Lean project. Use a virtual environment with an existing Python or install [uv](https://docs.astral.sh/uv/getting-started/installation/). Read the full Tools commit SHA from the downstream project's configuration or select a wheel with a verified SHA-256 from [Tools Releases](https://github.com/quantum-atlas-ai/qatlib-tools/releases).
+Qatlib Tools ships a single public CLI, `qatlib` (also invocable as `python -m qatlib`), covering workspace preparation, managed builds and checks, local diagnostics, cache and documentation snapshot handling, exact-head PR guards, the offline handbook, and the version-matched Agent Skill (`skills/qatlib/SKILL.md`). Lake installs the [Qatlib mathematics library](https://github.com/quantum-atlas-ai/qatlib) as a project dependency, and Elan manages the Lean toolchain from `lean-toolchain`.
+
+Have Git, Python 3.11+, and enough disk space for your Lean project. Run `uv tool install .` from a tools checkout to install it into an isolated [uv](https://docs.astral.sh/uv/getting-started/installation/) environment. Downstream projects can install from a pinned Git commit below or from a wheel with a verified SHA-256 from [Tools Releases](https://github.com/quantum-atlas-ai/qatlib-tools/releases). The planned PyPI distribution name is `qatlib`; use the sources above until the first PyPI release.
+
+## Choose a compatible package
+
+For the commands below, select a revision whose `pyproject.toml` names the distribution `qatlib` and declares the `qatlib` console script. A matching wheel starts with `qatlib-`. Earlier releases named `qatlib-tools` provide separate commands such as `qatlib-env` and `qatlib-retrieve`. Use the handbook from that release if the project still pins it.
+
+Use a fresh virtual environment for the unified CLI. The two distributions share Python import paths. Installing both can overwrite files, and removing either can leave the other incomplete even when `pip check` succeeds. If both were installed, recreate the environment from the project's chosen lock.
 
 ## Linux
 
-Run from the Lean project root after setting `TOOLS_SHA` to the full pinned SHA.
+Run from the Lean project root after setting `TOOLS_SHA` to the full pinned commit SHA:
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install "git+https://github.com/quantum-atlas-ai/qatlib-tools.git@${TOOLS_SHA}"
 .venv/bin/python -m pip check
-.venv/bin/qatlib-env --version
-.venv/bin/qatlib-env install-toolchain
-.venv/bin/qatlib-env prepare
+.venv/bin/qatlib --version
+.venv/bin/qatlib doctor --json
+.venv/bin/qatlib prepare --install-toolchain --json
 ```
 
-Install [Elan from its official releases](https://github.com/leanprover/elan/releases) before running `install-toolchain`. This command reads `lean-toolchain`, installs from the official source, and verifies Lean, Lake, and the sysroot. Check a representative project module with existing artifacts using `.venv/bin/qatlib-env run -- lake --no-build lean File.lean`.
+Install [Elan from its official releases](https://github.com/leanprover/elan/releases) before running `prepare --install-toolchain`. Without `--install-toolchain`, a missing pinned release fails immediately with exit code `78` (`toolchain_missing`) rather than letting an Elan shim download in the background. Once preparation succeeds, check a representative module with `.venv/bin/qatlib check File.lean --no-prepare`.
 
 ## Windows PowerShell
 
-Use [Git for Windows](https://gitforwindows.org/), Python 3.11+, and official Elan. Run from the project root after setting `$ToolsSha`.
+Use [Git for Windows](https://gitforwindows.org/), Python 3.11+, and official Elan. Run from the project root after setting `$ToolsSha`:
 
 ```powershell
 $env:PYTHONUTF8 = '1'
@@ -27,40 +35,46 @@ $env:PYTHONUTF8 = '1'
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install "git+https://github.com/quantum-atlas-ai/qatlib-tools.git@$ToolsSha"
 .\.venv\Scripts\python.exe -m pip check
-.\.venv\Scripts\qatlib-env.exe --version
-.\.venv\Scripts\qatlib-env.exe install-toolchain
-.\.venv\Scripts\qatlib-env.exe prepare --heavy-patterns=
-.\.venv\Scripts\qatlib-env.exe run --heavy-patterns= -- lake --no-build lean File.lean
+.\.venv\Scripts\qatlib.exe --version
+.\.venv\Scripts\qatlib.exe doctor --json
+.\.venv\Scripts\qatlib.exe prepare --install-toolchain --json
+.\.venv\Scripts\qatlib.exe check File.lean --no-prepare
 ```
 
-You can invoke the virtual environment executables directly. Managed builds run in a Windows Job Object. For a persistent setting, use `heavy_patterns = []` in your local configuration and confirm it with `qatlib-env config explain --json`.
+You can invoke `.venv\Scripts\qatlib.exe` directly. Managed builds run inside a Windows Job Object and default `heavy_patterns` to empty. If a shared repository config sets POSIX-only patterns, override `heavy_patterns = []` in your personal configuration and confirm with `qatlib doctor --json`.
 
-Use a short path such as `D:\lean\project`. For the first checkout, run `git -c core.longpaths=true clone <URL> D:\lean\project`. If Git has downloaded all objects and the checkout failed solely on path length, confirm there are no edits you need to preserve and finish with `git -c core.longpaths=true checkout --force HEAD`. This option only applies to Git. The system's `LongPathsEnabled` also requires the application to declare `longPathAware`. Run `prepare` in each worktree. Across volumes, Lake copies artifacts that it cannot hard-link.
+Use a short path such as `D:\lean\project`. With system `LongPathsEnabled=0`, Git for Windows can still check out long paths via `git -c core.longpaths=true clone <URL> D:\lean\project`. That `-c` flag applies only to that Git invocation and its children; pass it again for subsequent Git commands or persist it with `git config --local core.longpaths true`. Other tools depend on the OS toggle and their own `longPathAware` manifest. Run `qatlib prepare` separately in each worktree; across volumes, Lake falls back to copying artifacts it cannot hard-link.
 
-Use UTF-8 for scripts and manuals. In Windows PowerShell 5.1, `[IO.File]::WriteAllText(path, text, [Text.UTF8Encoding]::new($false))` writes UTF-8 without a BOM. Check LF, CRLF, and `.gitattributes` with `git ls-files --eol`. Lean 4.35 and Mathlib normalize CRLF to LF for source cache inputs. Windows `resolve-deps` sets `core.autocrlf=input` for its Git children and respects explicit dependency attributes. See [Windows builds and caches](build.md#windows).
+Use UTF-8 for scripts and documentation. In Windows PowerShell 5.1, `[IO.File]::WriteAllText(path, text, [Text.UTF8Encoding]::new($false))` writes UTF-8 without a BOM. Check LF, CRLF, and `.gitattributes` with `git ls-files --eol`. Lean 4.35 and Mathlib normalize CRLF to LF for source cache inputs, and Windows dependency materialization sets `core.autocrlf=input` on Git children while honoring explicit dependency attributes. See [Windows builds and caches](build.md#windows).
 
-## Optional public Lean Git mirror
+<a id="network-proxy"></a>
+<a id="optional-public-lean-git-mirror"></a>
 
-`qatlib-env prepare` follows the original URLs by default. If you need a mirror, choose an HTTPS service you trust.
+## Controlled Proxy (Preferred) and Optional Public Lean Git Mirror
+
+On restricted networks, **configuring a controlled network proxy (`HTTP_PROXY` / `HTTPS_PROXY`, or a runner-scoped checkout proxy) is always the preferred solution**: a controlled proxy covers authenticated private repositories, Elan toolchain downloads, CI checkouts, and ordinary Git/curl traffic without rewriting repository URLs.
+
+**Public Git mirror prefixes are strictly a fallback for anonymous public Lean dependencies**—they never solve private repository access, authenticated CI, Elan downloads, or R2 traffic. `qatlib prepare` uses upstream URLs by default; opt into a trusted HTTPS mirror prefix only when a controlled proxy is unavailable and only public Lean dependencies are fetched:
 
 ```bash
-qatlib-env prepare --gh-proxy https://ghfast.top/
-qatlib-env prepare --no-gh-proxy
+# Public Lean Git dependencies only
+QATLIB_GITHUB_PREFIX="https://ghfast.top/" qatlib prepare --json
+# Clear the variable to disable the mirror and fall back to direct / proxy
+QATLIB_GITHUB_PREFIX="" qatlib prepare --json
 ```
 
-The flags also work in PowerShell. Precedence is the CLI flag, `QATLIB_GITHUB_PREFIX`, the compatibility alias `QATLAS_GITHUB_PREFIX`, then direct. An empty canonical variable disables the alias. The prefix must end in `/` and contain no credentials, query, or fragment. The mirror receives only allowlisted full public Lean repository URLs and the locked commit. Tools tries verified local objects first. For missing objects, an isolated anonymous Git process fetches the pinned commit so Lake can read it locally. Ordinary Git, unknown URLs, private repositories, Gitea, R2, and APIs keep the caller's configuration. Floating updates use the original URLs. If the mirror returns 403 or 404 or times out, retry against the origin with `--no-gh-proxy`. For artifact restoration errors, inspect the Mathlib or R2 endpoint for the failing phase.
+In PowerShell, set `$env:QATLIB_GITHUB_PREFIX` (precedence: `QATLIB_GITHUB_PREFIX`, legacy alias `QATLAS_GITHUB_PREFIX`, then direct; an empty canonical variable disables the alias). For scoped Mathlib restores, you may also pass `--gh-proxy URL` or `--no-gh-proxy` to `qatlib cache get-mathlib Mathlib.Init`. The prefix must end in `/` and contain no credentials, query, or fragment; only allowlisted public Lean URLs at exact 40-character pins use the mirror, `lake-manifest.json` is never mutated, and private credentials are never sent. If a mirror returns 403/404 or times out, clear the prefix and use a controlled proxy or direct access.
 
-## Wheels and verified toolchain archives
+For reusing verified local Git sources across multiple worktrees on the same host, configure `QATLIB_PKG_MIRROR` (per-package single-flight locking); see [Offline preparation with Lake 5](build.md#offline-preparation-with-lake-5).
 
-Obtain the wheel SHA-256 from the official Release or a trusted manifest. Compare it with `sha256sum` or `Get-FileHash -Algorithm SHA256`, then run `-m pip install <wheel>` with the virtual environment's Python. To build from source, run `uv build`. If the downstream repository ships a Python package, follow its instructions for installing `./python`.
+## Wheels, packaged Skill, and official toolchain archives
 
-Obtain the official asset SHA-256 for your platform from [Lean Releases](https://github.com/leanprover/lean4/releases). Use the official ZIP on Windows or `.tar.zst` with `zstd` on Linux. The archive can arrive through a trusted artifact store.
+Obtain the wheel SHA-256 from the official Release or a trusted manifest, verify it with `sha256sum` or `Get-FileHash -Algorithm SHA256`, and install with `-m pip install <wheel>` inside your virtual environment. To build from source, run `uv build`. After installing:
 
-```bash
-qatlib-env install-toolchain --archive /path/to/lean-release.tar.zst --sha256 "$OFFICIAL_SHA256"
-```
+- Run `qatlib docs install` to read this handbook page offline;
+- Run `qatlib docs --skill-path` to locate the version-matched `skills/qatlib/SKILL.md` for Codex, Claude, Antigravity, or Orca bots.
 
-The command verifies the digest before extraction, checks the versions, and installs into Elan's exact release directory. Obtain the digest independently of any archive mirror. Tools' Git mirror flag applies only to the public Lean Git step. If Elan's download fails, record its stage and HTTP status and import the verified official archive. Use `qatlib-env docs install` to read the handbook packaged with the wheel.
+If Elan cannot fetch a Lean release directly, obtain the official platform archive (`.zip` on Windows, `.tar.zst` with `zstd` on Linux) and its official SHA-256 from [Lean Releases](https://github.com/leanprover/lean4/releases), verify the digest independently, and import it into Elan; Tools' Git mirror setting applies only to public Lean Git fetches.
 
 <a id="resource-footprint"></a>
 
@@ -82,4 +96,4 @@ The table below reports measured resource usage on Windows with Lean `v4.35.0` a
 | Memory (single process) | Peak single-process working set during dependency preparation, targeted build, and two-worktree checks | ~0.45–0.54 GiB |
 | Memory (build process group) | Peak combined working set across build-related processes during the same run | ~1.00–1.29 GiB |
 
-Note: Per-directory figures use logical file sizes, whereas the shared total reflects net volume usage. Because combined working sets sum sampled per-process measurements, shared memory pages may be counted more than once. When adding worktrees, budget disk space according to how much of the dependency cache each worktree will unpack. For parallel build sizing and admission control, see [Multiple Worktrees and Concurrency Budgets](build.md#note-concurrency).
+Note: Per-directory figures use logical file sizes, whereas the shared total reflects net volume usage. Because combined working sets sum sampled per-process measurements, shared memory pages may be counted more than once. When adding worktrees, budget disk space according to how much of the dependency cache each worktree will unpack. For Linux multi-worktree native cache measurements (80–83% physical block reduction at 8 worktrees) and co-located Runner budgets, see [Cross-worktree resource governance and co-located reuse](resource-governance.md); for parallel build sizing and admission control, see [Multiple Worktrees and Concurrency Budgets](build.md#note-concurrency).

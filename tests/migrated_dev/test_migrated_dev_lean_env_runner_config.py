@@ -17,7 +17,7 @@ class RunnerConfigTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.base = self.root / "ci"
         self.systemd = self.root / "systemd"
         common = self.base / "dev/runners/.env"
@@ -37,8 +37,9 @@ class RunnerConfigTests(unittest.TestCase):
             self.assertIn("QATLIB_RUNNER_CONFIG=" + item["config"], environment)
             self.assertNotIn("LEAN_NUM_THREADS=", environment)
             self.assertEqual(tomllib.loads(Path(item["config"]).read_text())["resources"]["jobs"], jobs)
-            self.assertEqual(stat.S_IMODE(Path(item["config"]).stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(Path(item["environment"]).stat().st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(Path(item["config"]).stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(Path(item["environment"]).stat().st_mode), 0o600)
             config = resources.resolve_config(self.root, env={"HOME": str(self.root / "home"),
                                                               "QATLIB_RUNNER_CONFIG": item["config"]})
             self.assertEqual(config.values["jobs"], jobs)
@@ -54,7 +55,7 @@ class RunnerConfigTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", "-m", "qatlib_env.runner_config", "--base", str(self.base),
                                  "--systemd-dir", str(self.systemd), "--lane", "secondary", "--instance", "build-2",
                                  "--jobs", "4", "--lean-threads", "2", "--module-timeout", "600"],
-                                env=env, text=True, capture_output=True, check=True)
+                                env=env, text=True, capture_output=True, check=True, timeout=60)
         report = json.loads(result.stdout)
         self.assertEqual(tomllib.loads(Path(report["config"]).read_text())["resources"]["module_timeout"], 600)
         self.assertTrue(all(Path(path).is_relative_to(self.root) for path in report.values()))

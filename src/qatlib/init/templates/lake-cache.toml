@@ -1,0 +1,7 @@
+cache.defaultService = "qatlib-r2"
+
+[[cache.service]]
+name = "qatlib-r2"
+kind = "s3"
+artifactEndpoint = "https://lake-cache.quantum-atlas.ai/artifacts"
+revisionEndpoint = "https://lake-cache.quantum-atlas.ai/revisions"

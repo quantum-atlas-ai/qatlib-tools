@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qatlib · 定理检索</title>
+<link rel="stylesheet" href="/index.css">
+<header><strong>Qatlib</strong><span>定理检索</span><small id="stats"></small></header>
+<main>
+<h1>从数学问题找到 Lean 声明</h1>
+<form id="form">
+  <input name="q" id="q" type="search" aria-label="检索问题" placeholder="搜索问题、完整声明名或别名" autocomplete="off">
+  <select id="library" aria-label="库和版本"><option value="@installed">当前项目锁</option><option value="">全部版本</option></select>
+  <input id="facet" aria-label="条件" placeholder="条件、路径或 Paper/Claim">
+  <button type="submit">检索</button>
+</form>
+<div id="examples"></div>
+<section aria-label="数学路径" id="navigation">
+  <label>大类<select id="area"></select></label>
+  <label>专题<select id="topic"></select></label>
+  <label>对象<select id="subject"></select></label>
+  <label>性质或操作<select id="law"></select></label>
+  <label>表示与条件<select id="representation"></select></label>
+</section>
+<div id="boundary"></div>
+<details id="coverage"><summary>检索范围与版本</summary></details>
+<p role="status" id="status"></p>
+<div class="split">
+  <section class="results">
+    <nav id="matches" aria-label="候选声明"></nav>
+    <div id="pager" hidden><button id="previous">上一页</button> <button id="next">下一页</button></div>
+  </section>
+  <article id="detail" tabindex="-1"></article>
+</div>
+</main>
+<script src="/index.js"></script>
+</html>

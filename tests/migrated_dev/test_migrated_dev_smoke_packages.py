@@ -22,12 +22,12 @@ def main() -> int:
         wheel_dir = temporary / "wheels"
         subprocess.run(["uv", "build", "--wheel", "--out-dir", str(wheel_dir)],
                        cwd=source, env=env, check=True)
-        wheel, = wheel_dir.glob("qatlib_tools-*.whl")
+        wheel, = wheel_dir.glob("qatlib-*.whl")
         code = """
 from importlib import import_module, metadata, resources
 from pathlib import Path
 import json, pkgutil, sys
-for package in ("qatlib_env", "qatlib_forge", "qatlib_search"):
+for package in ("qatlib", "qatlib_env", "qatlib_forge", "qatlib_search"):
     module = import_module(package)
     location = Path(module.__file__).resolve()
     expected = Path(sys.prefix) if sys.argv[1] == "wheel" else Path(sys.argv[2])
@@ -41,8 +41,8 @@ assert not assets.joinpath("retrieval-report.schema.json").is_file()
 assert resources.files("qatlib_env").joinpath("setup_runner.sh").is_file()
 from qatlib_env.workspace import main
 assert main(["docs"]) == 0
-entrypoints = {entry.name: entry for entry in metadata.distribution("qatlib-tools").entry_points}
-for name in ("qatlib-env", "qatlib-forge", "qatlib-retrieve"):
+entrypoints = {entry.name: entry for entry in metadata.distribution("qatlib").entry_points}
+for name in ("qatlib", "qatlib-env", "qatlib-forge", "qatlib-retrieve", "qatlib-lean-tools"):
     assert callable(entrypoints[name].load())
 print("PACKAGE_SMOKE_OK:", sys.argv[1])
 """
@@ -55,7 +55,7 @@ print("PACKAGE_SMOKE_OK:", sys.argv[1])
             result = subprocess.run([str(bin_dir / "qatlib-env"), "docs"], cwd=temporary,
                                     env=env, check=True, capture_output=True)
             assert result.stdout == (source / "README.md").read_bytes()
-            for cli in ("qatlib-env", "qatlib-forge", "qatlib-retrieve"):
+            for cli in ("qatlib", "qatlib-env", "qatlib-forge", "qatlib-retrieve", "qatlib-lean-tools"):
                 subprocess.run([str(bin_dir / cli), "--help"], cwd=temporary, env=env, check=True)
     return 0
 

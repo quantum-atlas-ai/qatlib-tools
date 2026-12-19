@@ -1,0 +1,8 @@
+name = "$name"
+version = "0.1.0"
+defaultTargets = ["$name"]
+enableArtifactCache = true
+restoreAllArtifacts = false
+
+[[lean_lib]]
+name = "$name"

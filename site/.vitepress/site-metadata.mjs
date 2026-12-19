@@ -4,6 +4,8 @@ import { languagePaths, pagePath } from './routes.mjs';
 
 const origin = 'https://quantum-atlas-ai.github.io';
 const imageName = 'qatlib-tools-social-preview.png';
+const siteName = 'Qatlib Tools';
+const titleTemplate = `:title · ${siteName}`;
 
 function pageSummary(source) {
   const withoutFrontmatter = source.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
@@ -20,6 +22,8 @@ export function siteMetadata(base, cleanUrls) {
   const image = siteUrl + imageName;
   const absolutePage = (page) => siteUrl + pagePath(page, cleanUrls);
   return {
+    title: siteName,
+    titleTemplate,
     sitemap: {
       hostname: siteUrl,
       transformItems: (items) => items.map((item) => ({
@@ -34,7 +38,10 @@ export function siteMetadata(base, cleanUrls) {
       if (summary && !pageData.description) {
         pageData.description = summary.length > 200 ? summary.slice(0, 197).trimEnd() + '…' : summary;
       }
-      const title = [pageData.title, 'qatlib-tools'].filter(Boolean).join(' | ');
+      const pageTitle = pageData.title || siteName;
+      const title = pageData.titleTemplate === false
+        ? pageTitle
+        : titleTemplate.replace(':title', () => pageTitle);
       const url = absolutePage(page);
       const routes = languagePaths(page, cleanUrls);
       const english = page.startsWith('en/');
@@ -47,7 +54,7 @@ export function siteMetadata(base, cleanUrls) {
         link('en', siteUrl + routes.en),
         link('x-default', siteUrl),
         meta('og:type', 'website'),
-        meta('og:site_name', 'qatlib-tools'),
+        meta('og:site_name', siteName),
         meta('og:locale', english ? 'en_US' : 'zh_CN'),
         meta('og:locale:alternate', english ? 'zh_CN' : 'en_US'),
         meta('og:url', url),

@@ -1,13 +1,23 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "PyYAML>=6,<7"]
 build-backend = "hatchling.build"
 
 [project]
-name = "qatlib-tools"
-version = "0.6.1"
-description = "Engineering handbook and reusable Lean tooling for Qatlib"
-readme = "README.md"
+name = "qatlib"
+version = "0.7.0"
+description = "Qatlib Tools for Lean 4 projects"
+readme = "PYPI.md"
 requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
 dependencies = [
     "Send2Trash>=2.2.0,<3",
     "psutil>=6,<8",
@@ -16,17 +26,21 @@ dependencies = [
 ]
 
 [project.scripts]
-qatlib-lean-tools = "qatlib_search.lean_tools:main"
-qatlib-env = "qatlib_env.__main__:main"
-qatlib-lsp = "qatlib_lsp.__main__:main"
-qatlib-forge = "qatlib_forge.__main__:main"
-qatlib-retrieve = "qatlib_search.retrieve:main"
+qatlib = "qatlib.cli:main"
 
 [project.optional-dependencies]
 validation = ["jsonschema>=4"]
 
+[project.urls]
+Homepage = "https://quantum-atlas-ai.github.io/qatlib-tools/"
+Documentation = "https://quantum-atlas-ai.github.io/qatlib-tools/"
+Repository = "https://github.com/quantum-atlas-ai/qatlib-tools"
+Issues = "https://github.com/quantum-atlas-ai/qatlib-tools/issues"
+Changelog = "https://github.com/quantum-atlas-ai/qatlib-tools/blob/main/CHANGELOG.md"
+
 [dependency-groups]
-build = ["hatchling"]
+# Hatchling requests editables dynamically for editable installs.
+build = ["hatchling", "editables~=0.3"]
 dev = [
     {include-group = "build"},
     "commitizen>=4.16.4,<5",
@@ -42,14 +56,51 @@ annotated_tag = true
 update_changelog_on_bump = true
 changelog_start_rev = "8e08137ae145cbd7faf12f47058b9883ee9f63d7"
 pre_bump_hooks = [
-    "uv run --no-sync python scripts/check_human_contracts.py",
     "uv run --locked python -m pytest -q",
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/qatlib_env", "src/qatlib_forge", "src/qatlib_search", "src/qatlib_lsp"]
+packages = ["src/qatlib", "src/qatlib_env", "src/qatlib_forge", "src/qatlib_lsp", "src/qatlib_search"]
+core-metadata-version = "2.4"
 
 [tool.hatch.build.targets.wheel.force-include]
-"README.md" = "qatlib_env/_manual.md"
-"docs" = "qatlib_env/docs"
+"README.md" = "qatlib/manual/README.md"
+"README.en.md" = "qatlib/manual/README.en.md"
+"GLOSSARY.md" = "qatlib/manual/GLOSSARY.md"
+"GLOSSARY.en.md" = "qatlib/manual/GLOSSARY.en.md"
+"CONTRIBUTING.md" = "qatlib/manual/CONTRIBUTING.md"
+"CONTRIBUTING.en.md" = "qatlib/manual/CONTRIBUTING.en.md"
+"LICENSE" = "qatlib/manual/LICENSE"
+".github/assets/qatlib-tools-wordmark.svg" = "qatlib/manual/.github/assets/qatlib-tools-wordmark.svg"
+".github/assets/qatlib-tools-wordmark-dark.svg" = "qatlib/manual/.github/assets/qatlib-tools-wordmark-dark.svg"
+"docs" = "qatlib/manual/docs"
+
+[tool.hatch.build.hooks.custom]
+path = "skills/hatch_build.py"
+
+[tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
+include = [
+    "/src/qatlib",
+    "/src/qatlib_env",
+    "/src/qatlib_forge",
+    "/src/qatlib_lsp",
+    "/src/qatlib_search",
+    "/docs",
+    "/skills",
+    "/.github/assets/qatlib-tools-wordmark*.svg",
+    "/pyproject.toml",
+    "/uv.lock",
+    "/PYPI.md",
+    "/README.md",
+    "/README.en.md",
+    "/CONTRIBUTING.md",
+    "/CONTRIBUTING.en.md",
+    "/GLOSSARY.md",
+    "/GLOSSARY.en.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/NOTICE",
+]
+exclude = ["**/__pycache__", "*.pyc", "**/.cache", "**/receipt.json", "/skills/catalog.json"]
 

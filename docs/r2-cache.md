@@ -7,7 +7,7 @@ GitHub Actions 缓存以仓库为边界。同仓内能恢复哪些缓存，还�
 1. 在 Cloudflare 的 **R2 Object Storage** 选择 **Create bucket**，创建例如 `lean-cache` 的桶，只放允许公开分发的工件。私有工件用独立桶。上传前检查 HTML、清单和归档是否带入未公开内容、私有源链接、本机路径或凭据。
 2. 在桶的 **Settings → Custom Domains** 绑定托管在 Cloudflare 的域名，例如 `cache.example.com`。为不可变内容配置 CDN 缓存，为 `latest.json` 等可变别名设短有效期或绕过缓存。临时探测可用公开开发 URL。 [R2 公开桶](https://developers.cloudflare.com/r2/buckets/public-buckets/)
 3. 在 **Manage API Tokens** 创建 **Object Read & Write** 凭据，范围限定到这个桶。将 Access Key ID 和 Secret Access Key 放在仅允许受保护生产分支使用的 GitHub Actions 环境中。S3 入口为 `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`，Lake 的写入 URL 路径要带桶名。公开域名接受匿名 GET。 [R2 鉴权](https://developers.cloudflare.com/r2/api/tokens/)
-4. 将下方配置提交为 `lake-cache.toml`。原生 Lake 使用其绝对路径作为 `LAKE_CONFIG`。只在受信上传步骤注入 `<access-key-id>:<secret-access-key>`，原生 Lake 使用 `LAKE_CACHE_KEY`，`qatlib-env` 使用包专用变量。PR 与公开 Pages 作业均不注入 R2 写凭据。Pages 部署权限单独配置。
+4. 将下方配置提交为 `lake-cache.toml`。原生 Lake 使用其绝对路径作为 `LAKE_CONFIG`。只在受信上传步骤注入 `<access-key-id>:<secret-access-key>`，原生 Lake 使用 `LAKE_CACHE_KEY`，`qatlib cache publish` 使用包专用变量。PR 与公开 Pages 作业均不注入 R2 写凭据。Pages 部署权限单独配置。
 
 ```toml
 cache.defaultService = "r2-read"
@@ -104,13 +104,21 @@ jobs:
         run: lake test
 ```
 
-## 使用 qatlib-env 的消费工作流
+## 使用 `qatlib` 的受管消费与文档快照工作流
 
-在 `qatlib-env.toml` 中设定仓库配置，让两段历史查找同一个命名空间。项目如有额外的测试构建目标，可设置 `tests`。两端提交同一份 Lake 读取配置。示例固定 CLI 到 v0.3.0，须等该版本公开后采用。专用 CI Runner 已授权在缓存未命中时编译，仍遵守资源上限。
+在 `qatlib.toml` 中通过显式继承与仓库命名空间让多层历史查找同一个缓存域（必要时在 `[profiles.ci]` 指定 `build_targets` 与 `lake_options`）。两端提交同一份只读 `lake-cache.toml`。专用 CI Runner 已授权在缓存未命中时编译，仍遵守共享池资源上限：
 
 ```toml
-library = "Qatlib"
-cache_repository = "quantum-atlas-ai/qatlib"
+schema = 1
+extends = ["builtin:qatlib"]
+
+[packages.Qatlib]
+repository = "https://github.com/quantum-atlas-ai/qatlib"
+cache_scope = "quantum-atlas-ai/qatlib"
+
+[profiles.ci]
+lake_options = ["-KCI"]
+build_targets = ["Qatlib"]
 ```
 
 ```yaml
@@ -137,30 +145,21 @@ jobs:
       - name: Install and build
         shell: bash
         run: |
-          uv tool install 'qatlib-tools @ git+https://github.com/quantum-atlas-ai/qatlib-tools.git@v0.3.0'
+          uv tool install 'qatlib @ git+https://github.com/quantum-atlas-ai/qatlib-tools.git@v0.3.0'
           export PATH="$(uv tool dir --bin):$PATH"
-          qatlib-env cache inspect --remote --json
-          qatlib-env ci build --allow-local-heavy
+          qatlib cache inspect --remote --json
+          qatlib prepare --profile ci --json
+          qatlib build --profile ci --allow-local-heavy --wait-admission 1200
 ```
 
-独立的受信生产端可在受保护的 `main` 上执行托管构建，只向该作业注入包专用写凭据，并将 `defaultUploadService` 指向 S3 API。原生生产端可用 `lake cache stage` 和 `put-staged` 上传工件，再用签名的 S3 PUT 写入完整清单别名。先通过构建和审计门禁，再发布。
+- **文档快照消费（无需 Lean）**：Pages 或本地文档构建可先调用 `qatlib cache restore-docs --snapshot <ID> --source https://cache.example.com/docs --to ./doc-output --json`（或 `--manifest path/to/manifest.json`）恢复经 SHA-256 校验的 `html` / `analysis` 快照；缺失时返回退出码 `69`（`status: "miss"`），再按工作流回退无写凭据生成。
+- **受信生产端发布**：独立的受信生产端在受保护 `main` 通过构建与审计门禁后，仅向发布作业注入独立写凭据，执行 `qatlib cache publish --expect-head "$FULL_SHA" --json`（或原生 `lake cache stage` / `put-staged` + 签名 S3 PUT），先传不可变对象再原子发布清单。
 
 ## 四步验证交接
 
 1. **访问。** 用限定桶权限的身份上传无害探测对象。无凭据运行 `curl -q -fsS https://cache.example.com/probe.txt` 并比对返回字节。再向公开域名发送无凭据 PUT，请求应被拒绝。
-2. **内容键。** 在 SHA 不同且输入相同的两份干净检出中运行 `qatlib-env cache inspect --json`，比较 `paths` 和 `input_tree`。可重复指定 `--path` 来明确路径顺序。文档兼容键和 HTML 指纹也用项目自身的脚本比较。
-3. **Lean。** 在消费端运行 `qatlib-env cache inspect --remote --json`。新提交的别名可以是 `404`，输入树别名应返回 `200` 和正数 `entry_count`。恢复工件后验证 `lake --no-build build Qatlib`，再跑内核审计。受信生产端补写消费端 SHA 别名后，再检查该别名。
-4. **Pages。** 检查精确归档是否在 Lean 初始化前成功恢复和验证。分别测试缺少对象、下载中断、摘要错误。缺少对象时可走无写凭据的本地生成路径。传输或校验失败应有明确报错。
+2. **内容键。** 在 SHA 不同且输入相同的两份干净检出中运行 `qatlib cache inspect --json`，比较 `paths` 和 `input_tree`。文档兼容键和 HTML 指纹也用项目自身的脚本比较。
+3. **Lean。** 在消费端运行 `qatlib cache inspect --remote --json`。新提交的别名可以是 `404`，输入树别名应返回 `200` 和正数 `entry_count`。恢复工件后验证 `qatlib check <代表性文件.lean> --no-prepare` 或 `lake --no-build build Qatlib`，再跑内核审计。受信生产端补写消费端 SHA 别名后，再检查该别名。
+4. **Pages。** 使用 `qatlib cache restore-docs` 验证精确归档能在安装 Lean 前成功恢复并校验 SHA-256。分别测试缺少对象（退出码 `69`）、下载中断与摘要错误；缺少对象时可走无写凭据的本地生成路径，传输或校验失败必须显式报错。
 
-`cache inspect` 对已提交的 `HEAD` 对象求哈希。默认路径由当前检出的配置决定，请使用相应的干净检出。`--remote` 用 curl 匿名 GET 两份清单并检查 Lake 映射结构。HTTP `404` 是有效的探测结果。传输、异常 HTTP 状态和清单格式错误会返回非零退出码。工件验证需要实际恢复并探测构建状态，见 [Actions 阶段计时与缓存回退排障](actions-timing.md)。
-
-### 原生归档与本地冷模块统计
-
-Lake 4.35 原生 revision manifest 可能为每个输入 depHash 指向一个完整
-`.ltar`，即使对应 `.olean` 尚未物化到 worktree。完整且精确的锁定依赖
-在所有原生归档经过真实哈希校验、输出映射注册成功后，会保留一份
-按依赖提交与工具链隔离的本地恢复凭据。冷模块统计只有在凭据完整覆盖
-依赖源码模块数、归档文件存在、每个已注册 depHash 仍指向相同归档时
-才能将该依赖视作 warm。旧版本、祖先近似映射、缺失或已漂移项均不复用。
-该凭据只用于资源准入估计，不替代 Lake 本身对实际输入的校验，
-更不替代 Build、Lint 或 Axiom Audit。
+`cache inspect` 对已提交的 `HEAD` 对象求哈希。默认路径由当前检出的配置决定，请使用相应的干净检出。`--remote` 只对公开缓存发出匿名 GET，JSON 报告标记 `remote_access: "anonymous"`。私有 R2 须用已获授权的只读缓存配置在此命令之外验证，例如通过配置好的读取端恢复工件后运行 `qatlib check <File.lean> --no-prepare`。HTTP `400`、`401` 和 `403` 会提示检查授权或公开端点配置。HTTP `404` 表示匿名请求未找到清单。传输、异常 HTTP 状态和清单格式错误会返回非零退出码。工件验证需要实际恢复并探测构建状态，见 [Actions 阶段计时与缓存回退排障](actions-timing.md)。

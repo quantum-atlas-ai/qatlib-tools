@@ -36,18 +36,19 @@ class CacheValidationErrors(unittest.TestCase):
                 with self.assertRaisesRegex(prepare.CacheError, "corrupt cache artifact content"):
                     prepare._restore_artifacts(project, manifest, {}, "fixture", env, "Dependency")
 
-    def test_only_completed_native_hash_comparisons_report_mismatch(self):
+    def test_native_byte_verification_never_uses_lake_or_checkpoints(self):
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
             (project / ".lake").mkdir()
             artifact = project / "artifact"
             artifact.write_bytes(b"bytes")
-            paths = {"0123456789abcdef.ltar": artifact}
-            with patch.object(r2_cache, "_run", return_value="fedcba9876543210\n"):
+            # Reference vectors from Lake 5.0 Hash.ofByteArray, including an
+            # input longer than one 64-bit word.
+            self.assertEqual(r2_cache._lake_byte_hash(b"bytes"), "ddd4b68ca2dd73b1")
+            self.assertEqual(r2_cache._lake_byte_hash(b"1234567890123456"), "41450ec6195fc564")
+            name = "ddd4b68ca2dd73b1.ltar"
+            with patch.object(r2_cache, "_run", side_effect=AssertionError("Lake subprocess executed")):
+                self.assertEqual(set(r2_cache._verify_artifact_hashes(project, {name: artifact}, {})), {name})
+                artifact.write_bytes(b"changed")
                 with self.assertRaises(r2_cache.ArtifactHashMismatch):
-                    r2_cache._verify_artifact_hashes(project, paths, {})
-            failure = budget.AdmissionError({"reasons": []}, hard=True)
-            with patch.object(r2_cache, "_run", side_effect=failure):
-                with self.assertRaises(budget.AdmissionError) as raised:
-                    r2_cache._verify_artifact_hashes(project, paths, {})
-                self.assertIs(raised.exception, failure)
+                    r2_cache._verify_artifact_hashes(project, {name: artifact}, {})

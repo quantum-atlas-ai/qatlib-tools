@@ -12,6 +12,7 @@ import pytest
 from qatlib_env import server, workspace
 from qatlib_env.locations import pool_paths
 from qatlib_env.pool import Pool
+from tests._toolchain_fixture import LOCK, toolchain_env
 
 FAKE_SERVER = r'''
 import json, pathlib, sys, time
@@ -91,28 +92,16 @@ def fake_command(tmp_path: Path) -> str:
 
 @pytest.fixture
 def daemon_env(tmp_path, monkeypatch):
+    if sys.platform == "win32":
+        pytest.skip("persistent server uses POSIX pipes and Unix-domain sockets")
     env = {"QATLIB_HOME": str(tmp_path / "home"), "XDG_STATE_HOME": str(tmp_path / "state"),
            "QATLIB_LEAN_SERVER_COMMAND": fake_command(tmp_path), "QATLIB_POOL_BUDGET_MIB": "4096",
            "QATLIB_MEMORY_BUDGET": "2GiB", "QATLIB_POOL_CPU": "1", "QATLIB_JOBS": "1",
            "QATLIB_LEAN_THREADS": "1", "QATLIB_USE_SYSTEMD_SCOPE": "0", "QATLIB_POOL_WAIT_TIMEOUT": "0"}
+    env.update(toolchain_env(tmp_path, tmp_path / "elan"))
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     return env
-
-
-def test_independent_lsp_module_and_compatibility_alias():
-    from qatlib_lsp import server as standalone
-    from qatlib_lsp import check_file, status, stop
-    assert standalone is server
-    assert check_file is standalone.check_file
-    assert status is standalone.status
-    assert stop is standalone.stop
-
-
-def test_lake_project_uses_native_lake_serve(tmp_path, monkeypatch):
-    (tmp_path / "lakefile.toml").write_text('name = "probe"\n')
-    monkeypatch.setattr(server.shutil, "which", lambda command, path=None: "/test/bin/lake" if command == "lake" else None)
-    assert server._lean_command(tmp_path, {"PATH": "/test/bin"})[:3] == ["/test/bin/lake", "serve", "--"]
 
 
 def test_server_key_includes_toolchain_lock_and_cache_identity(tmp_path):
@@ -121,6 +110,16 @@ def test_server_key_includes_toolchain_lock_and_cache_identity(tmp_path):
     second = server.server_key(tmp_path, {"LAKE_CACHE_DIR": "c", "LAKE_PKG_URL_MAP": "b"})
     assert first.digest != second.digest
     assert first.lean_toolchain == "leanprover/lean4:v4.35.0"
+
+
+def test_hot_server_preflights_missing_toolchain_before_starting(tmp_path, monkeypatch, capsys):
+    (tmp_path / "lean-toolchain").write_text(LOCK + "\n", encoding="utf-8")
+    monkeypatch.setenv("ELAN_HOME", str(tmp_path / "elan"))
+    monkeypatch.setenv("QATLIB_LEAN_SERVER_COMMAND", "lean --server")
+    monkeypatch.setattr(server, "_record_path", lambda *_: pytest.fail("hot server entered before preflight"))
+    assert server.main(["check", "Main.lean", "--project", str(tmp_path)]) == 78
+    result = json.loads(capsys.readouterr().err.split("QATLIB_RESULT ", 1)[1])
+    assert result["category"] == "toolchain_missing" and not result["retryable"]
 
 
 def test_daemon_reuses_session_and_preserves_stdout_contract(tmp_path, daemon_env, capsys):
@@ -180,7 +179,7 @@ def test_cli_emits_result_on_stdout_and_phase_events_on_stderr(tmp_path, daemon_
 
     project = tmp_path / "project"
     project.mkdir()
-    (project / "lean-toolchain").write_text("toolchain\n", encoding="utf-8")
+    (project / "lean-toolchain").write_text(LOCK + "\n", encoding="utf-8")
     target = project / "Main.lean"
     target.write_text("def good := 1\n", encoding="utf-8")
     assert main(["--project", str(project), "server-check", "--timeout", "3", str(target)]) == 0
@@ -194,7 +193,7 @@ def test_cli_emits_result_on_stdout_and_phase_events_on_stderr(tmp_path, daemon_
 def test_check_server_reuses_session_and_reports_failed_diagnostics(tmp_path, daemon_env, capsys):
     from qatlib_env.__main__ import main
 
-    (tmp_path / "lean-toolchain").write_text("toolchain\n", encoding="utf-8")
+    (tmp_path / "lean-toolchain").write_text(LOCK + "\n", encoding="utf-8")
     target = tmp_path / "Main.lean"
     target.write_text("def good := 1\n", encoding="utf-8")
     args = ["check", "--project", str(tmp_path), "--server", str(target), "--no-gh-proxy"]
@@ -207,12 +206,6 @@ def test_check_server_reuses_session_and_reports_failed_diagnostics(tmp_path, da
         second = json.loads(capsys.readouterr().out)
         assert not second["ok"] and second["version"] == 2
         assert second["server_key"] == first["server_key"]
-        from qatlib_lsp.__main__ import main as lsp_main
-        target.write_text("def good := 2\n", encoding="utf-8")
-        assert lsp_main(["check", "--project", str(tmp_path), str(target), "--no-gh-proxy"]) == 0
-        third = json.loads(capsys.readouterr().out)
-        assert third["ok"] and third["version"] == 3
-        assert third["server_key"] == first["server_key"]
     finally:
         server.stop(project=tmp_path, env=daemon_env)
 

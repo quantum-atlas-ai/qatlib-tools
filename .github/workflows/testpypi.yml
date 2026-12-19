@@ -1,0 +1,110 @@
+name: TestPyPI prerelease
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA of the prerelease on main
+        required: true
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+      manifest_sha256: ${{ steps.dist.outputs.manifest_sha256 }}
+      version: ${{ steps.dist.outputs.version }}
+    steps:
+      - name: Require public main dispatch and full SHA
+        env:
+          IS_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+          SOURCE_SHA: ${{ inputs.sha }}
+        run: |
+          test "$GITHUB_REPOSITORY" = quantum-atlas-ai/qatlib-tools
+          test "$IS_PRIVATE" = false
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify source is on main and passed CI
+        env:
+          SOURCE_SHA: ${{ inputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git cat-file -t "$SOURCE_SHA")" = commit
+          git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$SOURCE_SHA" -F per_page=1 |
+            jq -e --arg sha "$SOURCE_SHA" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"'
+          bash scripts/check_native_ci.sh "$SOURCE_SHA"
+          git checkout --detach "$SOURCE_SHA"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: false
+          python-version: '3.12'
+      - name: Build validated prerelease distributions
+        id: dist
+        run: bash scripts/build_release_dist.sh testpypi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: artifact
+        with:
+          name: testpypi-dist-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-dist/
+          if-no-files-found: error
+      - name: Record artifact identity
+        env:
+          ARTIFACT_ID: ${{ steps.artifact.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.artifact.outputs.artifact-digest }}
+        run: printf 'Artifact ID `%s`, archive SHA-256 `%s`\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency: testpypi-${{ needs.build.outputs.version }}
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/qatlib/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: release-dist
+      - name: Verify distribution checksums
+        working-directory: release-dist/packages
+        env:
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: |
+          printf '%s  ../SHA256SUMS.txt\n' "$MANIFEST_SHA256" | sha256sum --check
+          files=(*)
+          test "${#files[@]}" -eq 2
+          sha256sum --check ../SHA256SUMS.txt
+      - name: Require an unused TestPyPI version
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          status=$(curl --silent --show-error --retry 2 --output /dev/null --write-out '%{http_code}' \
+            "https://test.pypi.org/pypi/qatlib/$VERSION/json")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::Expected TestPyPI to return 404 for $VERSION, received $status. Check for an existing upload."
+            exit 1
+          fi
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: release-dist/packages/

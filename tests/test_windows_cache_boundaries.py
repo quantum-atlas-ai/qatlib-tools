@@ -10,10 +10,27 @@ from types import SimpleNamespace
 import pytest
 import tests._bootstrap  # noqa: F401
 from qatlib_env import prepare, workspace
+from qatlib.env import resources
 from qatlib_env.backends import windows_paths
 
 NAME = "0123456789abcdef.json"
 RECORD = {"schemaVersion": "2026-02-25", "service": "fixture", "data": {"x": 1}}
+
+
+def test_windows_volume_uses_disk_usage_and_cgroup_is_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(resources.sys, "platform", "win32")
+
+    def unavailable(*args):
+        pytest.fail("POSIX resource probe used on Windows")
+
+    monkeypatch.setattr(resources.os, "statvfs", unavailable, raising=False)
+    monkeypatch.setattr(resources, "_read", unavailable)
+    monkeypatch.setattr(resources.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, free=100))
+    report = resources.volume_space(tmp_path / "future-cache")
+    assert report["total_bytes"] == 1000 and report["free_bytes"] == 100
+    assert report["state"] == "blocked" and report["alerts"] == ["disk_hard_limit"]
+    assert report["inodes_available"] is None
+    assert resources.cgroup_v2_sample()["state"] == "unavailable"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows file locking")
@@ -55,8 +72,8 @@ class Handles:
 
     def CreateFile(self, name, access, sharing, security, disposition, flags, template):
         path = Path(name)
-        directory = access == 0x80
-        assert access in (0x80, 0x80010000) and sharing == 1
+        directory = access == 0x81
+        assert access in (0x81, 0x80010000) and sharing == (3 if directory else 1)
         assert disposition == 3 and flags == (0x02200000 if directory else 0x00200000)
         if path == self.fail:
             raise PermissionError("incompatible directory handle")
@@ -67,8 +84,9 @@ class Handles:
         def close():
             self.active.remove(path)
             self.closed.append(path)
-            if descriptor is not None:
-                os.close(descriptor)
+            if handle.descriptor is not None:
+                os.close(handle.descriptor)
+                handle.descriptor = None
         handle.Close = close
         self.active.append(path)
         self.opened.append(path)
@@ -96,6 +114,11 @@ class Handles:
         assert info["RootDirectory"] is None
         target = Path(info["FileName"])
         assert target.parent in self.active and handle.path in self.active
+        if os.name == "nt":
+            # os.replace has its own source handle on Windows. The real API
+            # moves through the same already-open handle.
+            os.close(handle.descriptor)
+            handle.descriptor = None
         os.replace(handle.path, target)
 
 
@@ -330,3 +353,17 @@ def test_native_windows_junction_is_rejected(mapping):
     with pytest.raises(prepare.CacheError, match="reparse-point"):
         prepare._publish_native_mappings(staged, cache)
     assert not list(outside.iterdir())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows junction")
+def test_locked_pool_rejects_junction_in_existing_parent(tmp_path):
+    from qatlib.locations import locked_package_pool_path
+
+    actual = (tmp_path / "actual").resolve()
+    actual.mkdir()
+    junction = actual.with_name("pool-junction")
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(actual)],
+                   check=True, capture_output=True)
+    with pytest.raises(ValueError, match="redirects"):
+        locked_package_pool_path({"QATLIB_LOCKED_PACKAGE_POOL": str(junction / "seeds")})
+    assert not list(actual.iterdir())

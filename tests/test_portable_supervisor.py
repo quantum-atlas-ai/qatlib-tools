@@ -79,7 +79,12 @@ def test_observation_failure_still_stops_direct_process(portable, monkeypatch):
     assert children[0].poll() is not None
 
 
-def test_failed_parent_cleans_observed_child_holding_stdout(portable, tmp_path):
+@pytest.mark.parametrize("observe", [True, pytest.param(False, marks=pytest.mark.skipif(
+    os.name != "posix", reason="POSIX process-group ownership"))])
+def test_failed_parent_cleans_observed_child_holding_stdout(portable, tmp_path, monkeypatch, observe):
+    if not observe:
+        # Model a child that inherits the pipe between observation snapshots.
+        monkeypatch.setattr(supervisor._Tree, "_portable_update", lambda self: {})
     pid_file = tmp_path / "pid"
     script = ("import subprocess,sys,time\n"
               "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'])\n"
@@ -216,19 +221,26 @@ def test_native_job_gate_cleans_unobserved_orphan_and_captured_pipe(tmp_path):
                            cleanup_callback=job.close, capture_output=True, text=True,
                            check=True, timeout=5, grace=0.05)
         assert raised.value.returncode == 7 and raised.value.stdout == "failed child\n"
-        assert not psutil.pid_exists(int(marker.read_text()))
+        # Windows can retain the PID briefly while asynchronous termination
+        # completes. Waiting on the process checks that the Job really killed it.
+        try:
+            psutil.Process(int(marker.read_text())).wait(timeout=3)
+        except psutil.NoSuchProcess:
+            pass
     finally:
         job.close()
 
 
 @pytest.mark.parametrize("wait_result", [0, 0xFFFFFFFF])
 def test_launcher_never_executes_when_event_wait_fails(monkeypatch, wait_result):
+    import ctypes
+
     from qatlib_env.backends import windows_launcher
-    event = Mock()
-    events = SimpleNamespace(OpenEvent=Mock(return_value=event), INFINITE=0xFFFFFFFF,
-                             WAIT_OBJECT_0=0, WaitForSingleObject=Mock(return_value=wait_result))
+    kernel = SimpleNamespace(OpenEventW=Mock(return_value=25),
+                             WaitForSingleObject=Mock(return_value=wait_result),
+                             CloseHandle=Mock())
     child = Mock(return_value=7)
-    monkeypatch.setitem(sys.modules, "win32event", events)
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
     monkeypatch.setattr(windows_launcher, "sys", SimpleNamespace(argv=["launcher", "event", "lake", "build"]))
     monkeypatch.setattr(windows_launcher.subprocess, "call", child)
     if wait_result:
@@ -238,4 +250,4 @@ def test_launcher_never_executes_when_event_wait_fails(monkeypatch, wait_result)
     else:
         assert windows_launcher.main() == 7
         child.assert_called_once_with(["lake", "build"])
-    event.Close.assert_called_once()
+    kernel.CloseHandle.assert_called_once_with(25)

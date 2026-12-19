@@ -31,7 +31,7 @@ class CredentialIsolationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="qatlas-credential-isolation-")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.home = self.root / "home"
         self.home.mkdir(mode=0o700)
 
@@ -131,7 +131,7 @@ class CredentialIsolationTests(unittest.TestCase):
             else:
                 self.assertNotIn("LAKE_PUBLIC_CACHE_KEY", env)
             child = subprocess.run([sys.executable, "-B", "-c", "import os; assert 'LAKE_CACHE_KEY' not in os.environ"],
-                                   env=env, capture_output=True, text=True, check=False)
+                                   env=env, capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual(child.returncode, 0, child.stderr)
             self.assertEqual(incoming["LAKE_CACHE_KEY"], GENERIC)
 
@@ -142,7 +142,7 @@ class CredentialIsolationTests(unittest.TestCase):
                 expected = selected or None
                 child = subprocess.run([sys.executable, "-B", "-c",
                                         "import os; assert os.environ.get('LAKE_CACHE_KEY') == " + repr(expected)],
-                                       env=child_env, capture_output=True, text=True, check=False)
+                                       env=child_env, capture_output=True, text=True, check=False, timeout=60)
                 self.assertEqual(child.returncode, 0, child.stderr)
             self.assertEqual(incoming["LAKE_CACHE_KEY"], GENERIC)
 
@@ -172,11 +172,12 @@ kind="s3"
 revisionEndpoint="http://127.0.0.1:{server.server_port}/revisions"
 s3Auth="{PUBLIC}"
 ''')
-        subprocess.run(["git", "init", "-q", str(project)], check=True)
-        subprocess.run(["git", "-C", str(project), "remote", "add", "origin", "https://github.com/fixture/library.git"], check=True)
+        subprocess.run(["git", "init", "-q", str(project)], check=True, timeout=60)
+        subprocess.run(["git", "-C", str(project), "remote", "add", "origin", "https://github.com/fixture/library.git"], check=True, timeout=60)
         snapshot(project)
-        env = credential_env({"ELAN_TOOLCHAIN": "leanprover/lean4:v4.35.0", "LAKE_CACHE_DIR": str(self.root / "cache"),
-                              "LAKE_CACHE_KEY": "malformed generic value"})
+        local_env = {name: os.environ[name] for name in ("SystemRoot", "PATH") if name in os.environ}
+        env = credential_env({**local_env, "NO_PROXY": "127.0.0.1", "ELAN_TOOLCHAIN": "leanprover/lean4:v4.35.0",
+                              "LAKE_CACHE_DIR": str(self.root / "cache"), "LAKE_CACHE_KEY": "malformed generic value"})
         self.assertEqual(prepare.restore_repository(project, project, env), "missing")
         self.assertTrue(requests)
         self.assertTrue(all("Credential=public_fixture_access_12345/" in (value or "") for value in requests))
@@ -206,9 +207,9 @@ name = "fixture"
 revisionEndpoint = "https://cache.example.invalid/revisions"
 ''')
         git = ["git", "-C", str(dependency)]
-        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "init", "-q"], check=True, timeout=60)
         snapshot(dependency)
-        revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
         (project / "lake-manifest.json").write_text(json.dumps({"packages": [{
             "name": "«Qatlib»", "type": "git", "rev": revision,
             "url": "https://github.com/quantum-atlas-ai/qatlib.git",
@@ -220,13 +221,13 @@ revisionEndpoint = "https://cache.example.invalid/revisions"
                        "https://ghfast.top/https://github.com/quantum-atlas-ai/qatlib.git",
                        "https://github.com/other/mirror.git"):
             with self.subTest(origin=origin), patch.object(prepare, "_fetch", return_value="404") as fetch:
-                subprocess.run([*git, "config", "remote.origin.url", origin], check=True)
+                subprocess.run([*git, "config", "remote.origin.url", origin], check=True, timeout=60)
                 self.assertEqual(prepare.restore_repository(project, dependency, env), "missing")
                 self.assertEqual(fetch.call_args_list[0].args[0],
                                  "https://cache.example.invalid/revisions/quantum-atlas-ai/qatlib/"
                                  f"tc/leanprover--lean4---v4.35.0/{revision}.jsonl")
                 self.assertEqual(subprocess.check_output(
-                    [*git, "config", "remote.origin.url"], text=True).strip(), origin)
+                    [*git, "config", "remote.origin.url"], text=True, timeout=60).strip(), origin)
 
 
 if __name__ == "__main__":

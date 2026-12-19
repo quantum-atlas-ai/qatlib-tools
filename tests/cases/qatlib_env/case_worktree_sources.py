@@ -4,14 +4,18 @@ import tests._bootstrap as _bootstrap  # noqa: F401
 from tests._git_fixture import snapshot, refresh_bare
 from pathlib import Path
 import importlib.util
+import errno
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parents[3] / "src/qatlib_env"
 from qatlib_env import workspace as lake
+from qatlib_env import offline, prepare
+from tests._toolchain_fixture import toolchain_env
 
 
 
@@ -21,7 +25,7 @@ class LocalSourceTest(unittest.TestCase):
         directory.mkdir(parents=True, exist_ok=True)
         self.temporary = tempfile.TemporaryDirectory(dir=directory)
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.project = self.root / "primary"
         self.project.mkdir()
         self.env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "LAKE_CACHE_DIR": str(self.root / "cache")}
@@ -56,7 +60,7 @@ class LocalSourceTest(unittest.TestCase):
 
     def git(self, *args, cwd):
         process = subprocess.run(["git", *args], cwd=cwd, env=self.env,
-                                 capture_output=True, text=True)
+                                 capture_output=True, text=True, timeout=60)
         if process.returncode:
             raise AssertionError(process.stderr)
         return process.stdout.strip()
@@ -113,7 +117,7 @@ class LocalSourceTest(unittest.TestCase):
             self.git("--git-dir=" + str(bare), "config", "uploadpack.allowFilter", allow_filter, cwd=self.root)
             partial = self.root / ("partial-clone-" + allow_filter)
             result = subprocess.run(["git", "clone", "-q", "--no-local", "--filter=tree:0", bare.as_uri(), str(partial)],
-                                    cwd=self.root, env=self.env, capture_output=True, text=True)
+                                    cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
             if partial.is_dir():
                 self.assertFalse(lake.usable_git_mirror(partial, self.revision, self.child, self.env))
             else:
@@ -129,6 +133,43 @@ class LocalSourceTest(unittest.TestCase):
         self.assertTrue(lake.usable_git_mirror(self.source, self.revision, self.child, self.env))
         mapped = lake.dependency_url_map(self.child, source=self.project, env=self.env)
         self.assertEqual(mapped["Pkg"], str(self.source))
+
+    def test_offline_file_uri_transfers_objects_without_borrowing_or_hard_links(self):
+        source = self.root / "mirror source.git"
+        self.git("clone", "-q", "--bare", self.url, str(source), cwd=self.root)
+        self.git("config", "uploadpack.allowFilter", "true", cwd=source)
+        env = {**self.env, **toolchain_env(self.child, self.root / "test-elan"),
+               "LAKE_PKG_URL_MAP": json.dumps({"Pkg": source.as_uri()}), "LAKE_CACHE_DIR": ""}
+        target = self.child / ".lake/packages/Pkg"
+        original = offline.supervisor.run
+
+        def child(command, **kwargs):
+            if command[0] == "git":
+                return original(command, **kwargs)
+            self.assertEqual(command[1:], ["resolve-deps"])
+            transport = kwargs["env"]
+            uri = json.loads(transport["LAKE_PKG_URL_MAP"])["Pkg"]
+            self.assertEqual(uri, source.as_uri())
+            self.assertIn("mirror%20source.git", uri)
+            if os.name == "nt":
+                self.assertRegex(uri, r"^file:///[A-Za-z]:/")
+            for args in (["init", "-q", str(target)],
+                         ["-C", str(target), "remote", "add", "origin", uri],
+                         ["-C", str(target), "fetch", "-q", "--filter=tree:0", "origin", self.revision],
+                         ["-C", str(target), "checkout", "-q", "--detach", "FETCH_HEAD"]):
+                subprocess.run(["git", *args], cwd=self.child, env=transport,
+                               capture_output=True, text=True, check=True, timeout=60)
+            return subprocess.CompletedProcess(command, 0)
+
+        before = (self.child / "lake-manifest.json").read_bytes()
+        with patch.object(offline.supervisor, "run", side_effect=child), \
+                patch("os.link", side_effect=OSError(errno.EXDEV, "different volumes")):
+            result = prepare.prepare(self.child, env, offline=True, account=False)
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(lake.git_head(target), self.revision)
+        self.assertEqual((self.child / "lake-manifest.json").read_bytes(), before)
+        self.assertFalse((target / ".git/objects/info/alternates").exists())
+        self.assertEqual((target / "Pkg.lean").read_text(), "def marker : Nat := 7\n")
 
     def test_ensure_pkg_mirror_clones_complete_repo_and_maps_it(self):
         mirror = self.root / "pkg-mirror"

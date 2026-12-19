@@ -1,4 +1,4 @@
-"""Offline topic list stays aligned with the site map and local links."""
+"""Check offline topics, bilingual governance indexes, and handbook links."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,7 +7,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from qatlib_env.workspace import main
+from qatlib.cli import main
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,10 +15,11 @@ TOPICS_RE = re.compile(r"const TOPICS = \[(.*?)\];", re.S)
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 ID_RE = re.compile(r"<a\s+id=\"([A-Za-z0-9_-]+)\"")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.M)
+ADR_ROW_RE = re.compile(r"^\| \[(\d{4})\]\(([^)\s]+)\) \| [^|\n]+ \| ([^|\n]+?) \|", re.M)
 
 
 def published_topics():
-    """Match qatlib-env docs --list: filename order, not stem order.
+    """Match qatlib docs --list in filename order.
 
     ``runner-troubleshooting.md`` sorts before ``runner.md`` because ``-``
     precedes ``.``.
@@ -60,17 +61,31 @@ def test_docs_list_matches_chinese_topics_and_the_site_map(capsys):
         assert name in topics
 
 
+def test_docs_command_selects_language_and_named_skill(capsys):
+    import json
+
+    assert main(["docs", "quickstart", "--lang", "en", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    assert data["lang"] == "en"
+    assert data["content"] == (ROOT / "docs/en/quickstart.md").read_bytes().decode()
+    assert main(["docs", "--skill-path", "qatlib", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    assert Path(data["path"]) == ROOT / "skills/qatlib/SKILL.md"
+    assert main(["docs", "--skill-path", "../qatlib", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["category"] == "usage"
+
+
 def test_handbook_relative_links_resolve_to_files_and_anchors():
     roots = [
         ROOT / "README.md",
         ROOT / "README.en.md",
         ROOT / "CONTRIBUTING.md",
         ROOT / "CONTRIBUTING.en.md",
-        ROOT / "DESIGN.md",
-        ROOT / "DESIGN.en.md",
+        ROOT / "GLOSSARY.md",
+        ROOT / "GLOSSARY.en.md",
         ROOT / "SECURITY.md",
-        * (ROOT / "docs").rglob("*.md"),
-        * (ROOT / ".github").rglob("*.md"),
+        *(ROOT / "docs").rglob("*.md"),
+        *(ROOT / ".github").rglob("*.md"),
     ]
     missing = []
     for path in roots:
@@ -96,3 +111,29 @@ def test_handbook_relative_links_resolve_to_files_and_anchors():
                 if fragment not in heading_ids(destination.read_text(encoding="utf-8")):
                     missing.append(f"{path.relative_to(ROOT)}: missing anchor {target}")
     assert missing == []
+
+
+def test_bilingual_adrs_share_names_and_status_and_are_indexed():
+    assert not (ROOT / "DESIGN.md").exists()
+    assert not (ROOT / "DESIGN.en.md").exists()
+    chinese = ROOT / "docs/adr"
+    english = ROOT / "docs/en/adr"
+    names = sorted(path.name for path in chinese.glob("*.md") if path.name != "README.md")
+    assert names == sorted(path.name for path in english.glob("*.md") if path.name != "README.md")
+    assert len(names) >= 4
+    assert [name[:4] for name in names] == [f"{number:04d}" for number in range(1, len(names) + 1)]
+    statuses = {}
+    for name in names:
+        records = [(directory / name).read_text(encoding="utf-8") for directory in (chinese, english)]
+        frontmatter = [re.match(r"^---\nstatus: (.+)\n---\n", record) for record in records]
+        assert all(frontmatter), name
+        assert frontmatter[0][1] == frontmatter[1][1], name
+        statuses[name] = frontmatter[0][1]
+    for readme, directory in (("README.md", chinese), ("README.en.md", english)):
+        index = directory / "README.md"
+        readme_path = ROOT / readme
+        assert index.relative_to(ROOT).as_posix() in LINK_RE.findall(readme_path.read_text(encoding="utf-8"))
+        rows = ADR_ROW_RE.findall(index.read_text(encoding="utf-8"))
+        assert [(number, (index.parent / link).resolve(), status) for number, link, status in rows] == [
+            (name[:4], directory / name, statuses[name]) for name in names
+        ], index.relative_to(ROOT)

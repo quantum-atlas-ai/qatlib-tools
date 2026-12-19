@@ -1,3 +1,4 @@
+import { readdirSync } from 'node:fs';
 import { defineConfig, type HeadConfig } from 'vitepress';
 import { renderSearchIndex } from './search.mjs';
 import { siteMetadata } from './site-metadata.mjs';
@@ -5,6 +6,12 @@ import { siteMetadata } from './site-metadata.mjs';
 const basePath = (process.env.VITEPRESS_BASE || '/qatlib-tools/').replace(/^\/+|\/+$/g, '');
 const base = basePath ? `/${basePath}/` : '/';
 const cleanUrls = process.env.VITEPRESS_CLEAN_URLS !== 'false';
+
+const adrPageNames = readdirSync(new URL('../../docs/adr/', import.meta.url))
+  .filter((name) => /^\d{4}-[a-z0-9-]+\.md$/.test(name))
+  .map((name) => name.slice(0, -3));
+// Existing site/src directories may still contain pages from before an ADR rename.
+const staleAdrPages = `**/docs/adr/!(${['index', ...adrPageNames].join('|')}).md`;
 
 const pngIcons = ['light', 'dark'].flatMap((theme) =>
   ['32x32', '16x16'].map((size): HeadConfig => [
@@ -23,6 +30,7 @@ export default defineConfig({
   ...siteMetadata(base, cleanUrls),
   base,
   srcDir: 'src',
+  srcExclude: [staleAdrPages],
   outDir: 'src/.vitepress/dist',
   cleanUrls,
   metaChunk: true,
@@ -69,51 +77,59 @@ export default defineConfig({
   locales: {
     root: {
       lang: 'zh-Hans',
-      title: 'qatlib-tools',
       description: 'Qatlib 工程手册与可复用 Lean 工具',
       themeConfig: {
         nav: [
-          { text: '五分钟验证', link: '/docs/quickstart' },
-          { text: '在 Lean 仓库里工作', link: '/docs/worktrees' },
-          { text: '维护者指南', link: '/docs/github-ci' },
+          { text: '快速开始', link: '/docs/quickstart' },
+          { text: 'CLI 速查', link: '/cli' },
+          { text: 'Agent Skills', link: '/skills' },
+          { text: '缓存看板', link: '/cache-board' },
+          { text: '理念与 ADR', link: '/docs/adr/' },
           { text: 'Qatlib 主站', link: 'https://quantum-atlas-ai.github.io/qatlib/' },
         ],
         sidebar: [
           {
-            text: '按顺序做完',
+            text: '快速上手',
             items: [
               { text: '手册首页', link: '/guide' },
               { text: '五分钟验证', link: '/docs/quickstart' },
-              { text: '安装与资源占用', link: '/docs/install' },
+              { text: 'CLI 与退出码速查', link: '/cli' },
+              { text: '随包 Agent Skills', link: '/skills' },
+              { text: '安装、代理与资源占用', link: '/docs/install' },
               { text: '第二棵工作树', link: '/docs/worktrees' },
               { text: '第一张草稿', link: '/docs/pull-requests' },
               { text: '贡献与自测', link: '/contributing' },
             ],
           },
           {
-            text: '维护者',
+            text: '核心能力与参考',
+            items: [
+              { text: '编译、缓存与预算', link: '/docs/build' },
+              { text: '跨工作树资源治理', link: '/docs/resource-governance' },
+              { text: '缓存基线就绪看板', link: '/cache-board' },
+              { text: 'Cloudflare R2 跨仓缓存', link: '/docs/r2-cache' },
+              { text: '证明复核与编译门禁', link: '/docs/verification' },
+              { text: 'Lean 验证服务 API', link: '/docs/verifier-api' },
+              { text: '私有验证队列', link: '/docs/verifier' },
+              { text: '文档、书目与检索', link: '/docs/lean-docs' },
+              { text: '审阅并行提交', link: '/docs/forge' },
+              { text: '进入公开库与预演', link: '/docs/promotion' },
+            ],
+          },
+          {
+            text: 'CI 与自托管 Runner',
             items: [
               { text: 'GitHub 工作流与 Pages', link: '/docs/github-ci' },
               { text: 'Actions 阶段计时与缓存回退', link: '/docs/actions-timing' },
-              { text: '审阅并行提交', link: '/docs/forge' },
               { text: '自托管 Runner', link: '/docs/runner' },
               { text: 'Runner 排障', link: '/docs/runner-troubleshooting' },
             ],
           },
           {
-            text: '编译与验证',
+            text: '理念与架构治理',
             items: [
-              { text: '编译、缓存与预算', link: '/docs/build' },
-              { text: 'Cloudflare R2 跨仓缓存', link: '/docs/r2-cache' },
-              { text: '证明复核与编译门禁', link: '/docs/verification' },
-            ],
-          },
-          {
-            text: '按需查阅',
-            items: [
-              { text: '文档、书目与检索', link: '/docs/lean-docs' },
-              { text: '进入公开库', link: '/docs/promotion' },
-              { text: '设计原则与维护边界', link: '/design' },
+              { text: '架构决策记录（ADR）', link: '/docs/adr/' },
+              { text: '领域词表', link: '/glossary' },
             ],
           },
         ],
@@ -138,51 +154,59 @@ export default defineConfig({
     en: {
       lang: 'en',
       link: '/en/',
-      title: 'qatlib-tools',
       description: 'Engineering handbook and reusable Lean tooling for Qatlib',
       themeConfig: {
         nav: [
-          { text: 'Five-minute check', link: '/en/docs/quickstart' },
-          { text: 'Work in a Lean repo', link: '/en/docs/worktrees' },
-          { text: 'Maintainer guide', link: '/en/docs/github-ci' },
+          { text: 'Quickstart', link: '/en/docs/quickstart' },
+          { text: 'CLI', link: '/en/cli' },
+          { text: 'Skills', link: '/en/skills' },
+          { text: 'Cache Board', link: '/en/cache-board' },
+          { text: 'ADRs', link: '/en/docs/adr/' },
           { text: 'Qatlib Portal', link: 'https://quantum-atlas-ai.github.io/qatlib/' },
         ],
         sidebar: [
           {
-            text: 'Do these in order',
+            text: 'Getting started',
             items: [
               { text: 'Handbook', link: '/en/guide' },
               { text: 'Five-minute check', link: '/en/docs/quickstart' },
-              { text: 'Install and resource usage', link: '/en/docs/install' },
+              { text: 'CLI & exit codes', link: '/en/cli' },
+              { text: 'Bundled Agent Skills', link: '/en/skills' },
+              { text: 'Install, proxy & footprint', link: '/en/docs/install' },
               { text: 'A second worktree', link: '/en/docs/worktrees' },
               { text: 'First draft', link: '/en/docs/pull-requests' },
               { text: 'Contributing', link: '/en/contributing' },
             ],
           },
           {
-            text: 'Maintainers',
+            text: 'Core capabilities',
+            items: [
+              { text: 'Build, cache, and budget', link: '/en/docs/build' },
+              { text: 'Resource governance & co-located reuse', link: '/en/docs/resource-governance' },
+              { text: 'Cache readiness board', link: '/en/cache-board' },
+              { text: 'Cross-repository R2 caching', link: '/en/docs/r2-cache' },
+              { text: 'Proof verification and build gates', link: '/en/docs/verification' },
+              { text: 'Lean verifier API', link: '/en/docs/verifier-api' },
+              { text: 'Private verification queue', link: '/en/docs/verifier' },
+              { text: 'Docs, bibliography, retrieval', link: '/en/docs/lean-docs' },
+              { text: 'Review concurrent commits', link: '/en/docs/forge' },
+              { text: 'Promotion & simulation', link: '/en/docs/promotion' },
+            ],
+          },
+          {
+            text: 'CI and runners',
             items: [
               { text: 'GitHub workflows and Pages', link: '/en/docs/github-ci' },
               { text: 'Actions stage timing and cache fallback', link: '/en/docs/actions-timing' },
-              { text: 'Review concurrent commits', link: '/en/docs/forge' },
               { text: 'Self-hosted runners', link: '/en/docs/runner' },
               { text: 'Runner troubleshooting', link: '/en/docs/runner-troubleshooting' },
             ],
           },
           {
-            text: 'Build and verification',
+            text: 'Architecture and governance',
             items: [
-              { text: 'Build, cache, and budget', link: '/en/docs/build' },
-              { text: 'Cross-repository R2 caching', link: '/en/docs/r2-cache' },
-              { text: 'Proof verification and build gates', link: '/en/docs/verification' },
-            ],
-          },
-          {
-            text: 'Look up when needed',
-            items: [
-              { text: 'Docs, bibliography, retrieval', link: '/en/docs/lean-docs' },
-              { text: 'Entering the public library', link: '/en/docs/promotion' },
-              { text: 'Design principles', link: '/en/design' },
+              { text: 'Architecture Decision Records', link: '/en/docs/adr/' },
+              { text: 'Glossary', link: '/en/glossary' },
             ],
           },
         ],

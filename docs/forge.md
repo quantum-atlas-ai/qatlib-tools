@@ -9,10 +9,10 @@
 先记下网页上的 head SHA。阅读前后各取一次。两次不一致，就停下来用新的 SHA 重新查。
 
 ```bash
-qatlib-forge pr checks <编号> --expected-head <40 位小写 SHA>
+qatlib pr checks <PR 编号或 URL> --expect-head <40 位小写 SHA> --json
 ```
 
-命令退出码为 0 只表示取回了结果。作业是否通过，看返回的状态：`success`、`failure`、`skipped`、`cancelled`、`pending`、`absent`。`skipped`、还在排队、没有记录、基础设施故障，都不算通过。筛选方式和状态含义见 `qatlib-forge pr checks --help`。
+命令退出码为 0 只表示按预期 SHA 取回了结果（若远端 head 已推进导致不匹配则会直接失败）。作业是否通过，看返回的状态：`success`、`failure`、`skipped`、`cancelled`、`pending`、`absent`。`skipped`、还在排队、没有记录、基础设施故障，都不算通过。筛选方式和参数说明见 `qatlib pr checks --help`。
 
 GitHub 把 check-runs、提交 statuses 和 Actions jobs 放在不同接口里。核对时用状态记录中的目标 URL 对上仓库、工作流运行和具体作业，并按完整 SHA 翻页，避免停在旧的一页。[GitHub Checks API](https://docs.github.com/en/rest/checks/runs) · [GitHub Commit Statuses API](https://docs.github.com/en/rest/commits/statuses)
 
@@ -30,7 +30,7 @@ Gitea 的草稿跟随实例配置的标题前缀，例如 `WIP:` 或 `[WIP]`，A
 
 ## 本地分支和创建草稿
 
-查看和推送本地分支用 `git`。创建和更新拉取请求可以用 GitHub 的 `gh`，也可以用上面的 Gitea 客户端或平台 API。GitHub 的草稿是独立的 `isDraft`：`gh pr create --draft` 创建，`gh pr ready` 转为就绪。[gh pr ready](https://cli.github.com/manual/gh_pr_ready)
+查看和推送本地分支用原生 `git`。创建和更新拉取请求直接使用 GitHub 官方 `gh`、Gitea 官方 `gt` 或平台 API。GitHub 的草稿是独立的 `isDraft`：`gh pr create --draft` 创建，`gh pr ready` 转为就绪。[gh pr ready](https://cli.github.com/manual/gh_pr_ready)
 
 <a id="reuse"></a>
 
@@ -46,20 +46,15 @@ Gitea 的草稿跟随实例配置的标题前缀，例如 `WIP:` 或 `[WIP]`，A
 
 例如当前 head 已经构建通过，其后主线只改了另一篇构建不会读的文档。上面三条都成立时，不需要每张在途拉取请求都再合并一次主线并各自重编。只要拉取请求又推了新提交、主线改了构建输入，或两边改了同一个文件，就对当前这对提交重新验证。
 
-在同时含有这两个提交的本地仓库里：
+在同时含有相关提交的本地仓库里，先用原生 Git 核对祖先关系与改动路径交集：
 
 ```bash
-qatlib-forge pr paths \
-  --project . \
-  --base <当前基线的完整 SHA> \
-  --head <当前 head 的完整 SHA> \
-  --workflow .github/workflows/<工作流文件> \
-  --tested-base <受测基线 SHA> \
-  --tested-head <受测 head SHA> \
-  --ci-success
+git merge-base --is-ancestor <受测基线 SHA> <当前基线 SHA>
+git diff --name-only <受测基线 SHA>..<当前基线 SHA>
+git diff --name-only <当前基线 SHA>...<当前 head SHA>
 ```
 
-`--tested-base` 和 `--tested-head` 成对出现。工具不代查 CI，所以只在你已经确认适用作业成功之后才加上 `--ci-success`。把受测提交、作业链接和变更路径写进审阅记录。过滤规则解释不了、主线上有相关改动，或证据缺一项时，重新跑当前组合。
+确认两个路径集合没有交集，且主线新增改动均未命中目标工作流的构建路径规则后，将受测提交、作业链接和变更路径写进审阅记录。过滤规则解释不了、主线上有相关改动，或证据缺一项时，重新跑当前组合。
 
 <a id="concurrent-writes"></a>
 
@@ -67,24 +62,24 @@ qatlib-forge pr paths \
 
 审阅完成到真正合并之间，远端仍可能收到新提交。把审阅过的完整 head 交给服务端，在合并时比对。
 
-GitHub：
+GitHub 原生 `gh`：
 
 ```bash
-gh pr merge <编号> --match-head-commit <40 位 SHA>
+gh pr merge <编号> --squash --match-head-commit <40 位 SHA>
 ```
 
-两个平台都可以：
+GitHub 与 Gitea 通用受保护合并（可同时删除源分支）：
 
 ```bash
-qatlib-forge pr merge <编号> --expected-head <40 位小写 SHA>
+qatlib pr merge <PR 编号或 URL> --expect-head <40 位小写 SHA> --method squash --delete-branch
 ```
 
 合并前再看适用 CI 和你自己的权限。[GitHub 合并接口](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
 
-删除前核对推送目标、默认分支和保护规则，再确认远端 SHA：
+单独删除远端分支前，核对推送目标、默认分支和保护规则，再使用带租约比对的原生 Git 命令删除：
 
 ```bash
-qatlib-forge branch delete <分支> --expected-sha <40 位小写 SHA>
+git push --force-with-lease=refs/heads/<分支>:<40 位小写 SHA> <远端> :refs/heads/<分支>
 ```
 
-底层是 `git push --force-with-lease=refs/heads/<分支>:<SHA> <远端> :refs/heads/<分支>`。远端引用和预期 SHA 不一致时，Git 拒绝删除。保护规则读不全，或远端已经有新提交时，停下来再核对。[git push](https://git-scm.com/docs/git-push)
+远端引用和预期 SHA 不一致时，Git 拒绝删除。保护规则读不全，或远端已经有新提交时，停下来再核对。[git push](https://git-scm.com/docs/git-push)

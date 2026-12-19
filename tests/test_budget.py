@@ -4,14 +4,60 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from qatlib_env import budget, ci, config, diagnostics, pool, r2_cache, resources, workspace
+from qatlib_env import admission, budget, ci, config, diagnostics, pool, prepare, r2_cache, resources, workspace
 from qatlib_env.cloud import CloudLoop
 from qatlib_search.lean_tools import main as lean_tools
+
+
+@pytest.mark.parametrize(("free", "state", "alerts"), [
+    (16, "ok", []), (15, "warning", ["disk_soft_limit"]), (10, "blocked", ["disk_hard_limit"]),
+])
+def test_volume_watermark_boundaries(tmp_path, monkeypatch, free, state, alerts):
+    monkeypatch.setattr(resources.sys, "platform", "linux")
+    monkeypatch.setattr(resources.os, "statvfs", lambda path: SimpleNamespace(
+        f_frsize=4096, f_bsize=4096, f_blocks=100, f_bavail=free, f_files=100, f_favail=20), raising=False)
+    actual = resources.volume_space(tmp_path / "missing" / "cache")
+    assert actual["probed_at"] == str(tmp_path)
+    assert actual["free_bytes"] == free * 4096 and actual["available_percent"] == free
+    assert actual["state"] == state and actual["alerts"] == alerts
+    assert actual["inodes_available"] == 20
+    assert resources.volume_space(tmp_path, soft_percent=70, hard_percent=80)["state"] == "blocked"
+    with pytest.raises(ValueError):
+        resources.volume_space(tmp_path, soft_percent=95)
+
+
+def test_cgroup_v2_sample_handles_partial_and_unavailable_counters(tmp_path, monkeypatch):
+    monkeypatch.setattr(resources.sys, "platform", "linux")
+    proc, root = tmp_path / "proc", tmp_path / "cgroup"
+    write(proc, "self/cgroup", "5:cpu:/other\n0::/nested\n")
+    write(root, "nested/memory.current", "12\n")
+    write(root, "nested/memory.peak", "bad\n")
+    write(root, "nested/memory.stat", "anon 7\nfile 5\npgfault 17\n")
+    write(root, "nested/io.stat", "\n8:0 rbytes=19 wbytes=30 rios=2 invalid=oops\ncorrupt\n")
+    assert resources.cgroup_v2_sample(proc_root=proc, cgroup_root=root) == {
+        "state": "available", "memory_current_bytes": 12, "memory_peak_bytes": None,
+        "memory_anon_bytes": 7, "memory_file_bytes": 5, "io": {"8:0": {"rbytes": 19, "wbytes": 30, "rios": 2}},
+    }
+    original = resources._read
+
+    def restricted(path):
+        if path.is_relative_to(root):
+            raise PermissionError(path)
+        return original(path)
+
+    monkeypatch.setattr(resources, "_read", restricted)
+    assert resources.cgroup_v2_sample(proc_root=proc, cgroup_root=root) == {
+        "state": "unavailable", "memory_current_bytes": None, "memory_peak_bytes": None,
+        "memory_anon_bytes": None, "memory_file_bytes": None, "io": None,
+    }
 
 
 def git(root, *args):
@@ -55,7 +101,9 @@ def project(tmp_path, monkeypatch):
     for index in range(25):
         write(root, f"Consumer/Group/M{index}.lean", "import Consumer.Base\ndef item := 1\n")
     commit(root)
-    tc = tmp_path / "toolchain"
+    from tests._toolchain_fixture import install_fixture
+    monkeypatch.setenv("ELAN_HOME", str(tmp_path / "installed-elan"))
+    tc = install_fixture(tmp_path / "installed-elan")
     write(tc, "src/lean/Init.lean", "prelude\n")
     write(tc, "lib/lean/Init.olean", "precompiled-toolchain")
     for variables in config.ENV_FIELDS.values():
@@ -160,6 +208,61 @@ def test_locked_dependency_olean_without_trace_is_warm(project):
     assert report["warm_modules"] == 2
 
 
+def test_prepare_counts_import_closure_with_older_locked_dependency_outputs(project, tmp_path):
+    dependency = project / ".lake/packages/Dependency"
+    write(dependency, "lakefile.toml", 'name="Dependency"\n[[lean_lib]]\nname="Dependency"\n'
+          '[[lean_lib]]\nname="DependencyTest"\n')
+    write(dependency, "Dependency/Basic.lean", "module\nprelude\nimport Dependency.Transitive\n")
+    source = write(dependency, "Dependency/Transitive.lean", "prelude\n")
+    write(dependency, "Dependency/Unused.lean", "import DependencyTest.Fixture\n")
+    write(dependency, "DependencyTest/Fixture.lean", "import Dependency.Basic\n")
+    git(dependency, "init", "-q")
+    commit(dependency)
+    rev = git(dependency, "rev-parse", "HEAD")
+    write(project, "lake-manifest.json", json.dumps({"packages": [{"name": "Dependency", "rev": rev}]}))
+    write(project, "lakefile.toml", 'name="Consumer"\ndefaultTargets=["Main"]\n'
+          '[[lean_lib]]\nname="Main"\nroots=["Consumer"]\n')
+    root_source = write(project, "Consumer/Leaf.lean", "import Dependency.Basic\n")
+    commit(project)
+    outputs(project)
+
+    build = dependency / ".lake/build/lib/lean/Dependency"
+    for filename in ("Basic.olean", "Basic.olean.server", "Basic.trace", "Transitive.olean", "Transitive.trace"):
+        path = write(build, filename, '{"depHash":"fixture"}' if filename.endswith(".trace") else "artifact")
+        os.utime(path, (1_000_000_000, 1_000_000_000))
+    env = {**os.environ, "LAKE_CACHE_DIR": str(tmp_path / "empty-cache")}
+    assert prepare.cold_modules(project, env) == 0
+    assert budget.estimate(project, ["Consumer.Leaf"], env=env)["cold_or_rebuild_modules"] == 0
+
+    server = build / "Basic.olean.server"
+    server.rename(tmp_path / server.name)
+    assert prepare.cold_modules(project, env) == 1
+    (tmp_path / server.name).rename(server)
+
+    olean = build / "Transitive.olean"
+    olean.rename(tmp_path / olean.name)
+    assert prepare.cold_modules(project, env) == 1
+    (tmp_path / olean.name).rename(olean)
+
+    root_source.write_text("import Dependency.Basic\ndef changed := 2\n")
+    stamp = time.time_ns() + 10_000_000_000
+    os.utime(root_source, ns=(stamp, stamp))
+    assert prepare.cold_modules(project, env) == 1
+
+    source.write_text("prelude\ndef changed := 3\n")
+    assert prepare.cold_modules(project, env) == 3
+
+
+def test_module_system_olean_without_server_output_is_cold(project):
+    write(project, "Consumer/Leaf.lean", "module\ndef leaf := 1\n")
+    commit(project)
+    outputs(project)
+    assert prepare.cold_modules(project) == 1
+    assert budget.estimate(project, ["Consumer.Leaf"])["warm_modules"] == 0
+    write(project, ".lake/build/lib/lean/Consumer/Leaf.olean.server", "server output")
+    assert prepare.cold_modules(project) == 0
+
+
 def test_elan_native_revision_mapping_counts_as_warm_before_materialization(project, tmp_path):
     dependency = project / ".lake/packages/Dependency"
     dependency.mkdir(parents=True)
@@ -176,7 +279,7 @@ def test_elan_native_revision_mapping_counts_as_warm_before_materialization(proj
     artifact = "0123456789abcdef.olean"
     write(cache, "artifacts/" + artifact, "native-cache-olean")
     write(cache, f"revisions/Dependency/{revision}.jsonl", json.dumps("2026-03-17") + "\n" +
-         json.dumps(["input-hash", artifact]) + "\n")
+         json.dumps(["0123456789abcdef", artifact]) + "\n")
     env = {**os.environ, "LAKE_CACHE_DIR": str(cache),
            "LAKE_PKG_URL_MAP": json.dumps({"Dependency": str(dependency)})}
     report = budget.estimate(project, ["Consumer.Leaf"], env=env)
@@ -184,29 +287,266 @@ def test_elan_native_revision_mapping_counts_as_warm_before_materialization(proj
     assert report["warm_modules"] == 2
 
 
-def test_verified_native_archive_receipt_prevents_false_cold_locked_dependency(project, tmp_path):
-    from qatlib_env import native_revision, prepare
-    dependency=project/".lake/packages/Dependency";dependency.mkdir(parents=True)
-    write(dependency,"lakefile.toml",'name="Dependency"\n[[lean_lib]]\nname="Dependency"\n')
-    write(dependency,"Dependency/Basic.lean","def provider := 1\n")
-    git(dependency,"init","-q");commit(dependency)
-    revision=git(dependency,"rev-parse","HEAD")
-    write(project,"lake-manifest.json",json.dumps({"packages":[{"name":"Dependency","rev":revision,"type":"git"}]}))
-    write(project,"Consumer/Leaf.lean","import Dependency.Basic\ndef leaf := provider\n")
-    commit(project);outputs(project)
-    cache=tmp_path/"native-verified";dep_hash="1"*16;archive="2"*16+".ltar"
-    write(cache,"artifacts/"+archive,"native archive fixture")
-    output=write(cache,"outputs/Dependency/"+dep_hash+".json",json.dumps({"data":archive}))
-    manifest=write(tmp_path,"exact.jsonl",json.dumps("2026-03-17")+"\n"+json.dumps([dep_hash,archive])+"\n")
-    toolchain=(project/"lean-toolchain").read_text().strip()
-    assert native_revision.record(cache,"Dependency",revision,toolchain,manifest)
-    env={**os.environ,"LAKE_CACHE_DIR":str(cache)}
-    assert budget.estimate(project,["Consumer.Leaf"],env=env)["cold_or_rebuild_modules"]==0
-    assert prepare.cold_modules(project,env)==0
-    # A missing registered mapping must never erase a real cold dependency.
-    output.unlink()
-    assert budget.estimate(project,["Consumer.Leaf"],env=env)["cold_or_rebuild_modules"]>=1
-    assert prepare.cold_modules(project,env)>=1
+def test_exact_restoration_counts_registered_archives_as_warm(project, tmp_path, monkeypatch):
+    dependency = project / ".lake/packages/Dependency"
+    dependency.mkdir(parents=True)
+    git(dependency, "init", "-q")
+    write(dependency, "lakefile.toml", 'name="Dependency"\n[[lean_lib]]\nname="Dependency"\n')
+    write(dependency, "Dependency/Heavy.lean", "def provider := 1\n")
+    write(dependency, "lake-cache.toml", '[cache]\ndefaultService="sample"\n[[cache.service]]\nname="sample"\n'
+          'revisionEndpoint="https://cache.example.test"\n')
+    commit(dependency)
+    revision = git(dependency, "rev-parse", "HEAD")
+    write(project, "lake-manifest.json", json.dumps({"packages": [{"name": "Dependency", "rev": revision, "type": "git",
+                                                                  "url": "https://github.com/sample/Dependency"}]}))
+    write(project, "Consumer/Leaf.lean", "import Dependency.Heavy\ndef leaf := provider\n")
+    commit(project)
+    outputs(project)
+    env = {**os.environ, "LAKE_CACHE_DIR": str(tmp_path / "cache"), "ELAN_TOOLCHAIN": "leanprover/lean4:v4.35.0"}
+    cli = {"heavy_patterns": "Dependency.Heavy"}
+    target = ["Consumer.Leaf"]
+    assert "task_memory_exceeded" in {row["code"] for row in budget.estimate(project, target, env=env, cli=cli)["reasons"]}
+    artifact = "0123456789abcdef.ltar"
+    key = "fedcba9876543210"
+    manifest = json.dumps("2026-03-17") + "\n" + json.dumps([key, artifact]) + "\n"
+
+    def fetch(url, destination, *_):
+        assert url.endswith(revision + ".jsonl")
+        destination.write_text(manifest)
+        return "200"
+
+    monkeypatch.setattr(prepare, "_fetch", fetch)
+    monkeypatch.setattr(prepare, "_restore_artifacts", lambda *args: write(tmp_path, "cache/artifacts/" + artifact, "archive"))
+    mapping = "cache/outputs/Dependency/" + key + ".json"
+    monkeypatch.setattr(prepare, "_register_mappings", lambda *args: write(tmp_path, mapping, '{"data":"' + artifact + '"}'))
+    assert prepare.restore_repository(project, dependency, env) == revision + ".jsonl"
+    assert prepare.cold_modules(project, env) == 0
+    assert budget.admit(project, target, env=env, cli=cli)["cold_or_rebuild_modules"] == 0
+    (tmp_path / mapping).rename(tmp_path / "moved-mapping.json")
+    assert not budget.package_cache_warm(project, dependency, env)
+    (tmp_path / "moved-mapping.json").rename(tmp_path / mapping)
+    (tmp_path / "cache/artifacts" / artifact).write_bytes(b"")
+    assert not budget.package_cache_warm(project, dependency, env)
+    write(tmp_path, "cache/artifacts/" + artifact, "archive")
+    write(dependency, "Dependency/Heavy.lean", "def provider := 2\n")
+    assert not budget.package_cache_warm(project, dependency, env)
+    commit(dependency)
+    assert not budget.package_cache_warm(project, dependency, env)
+
+
+def test_run_prepares_before_using_estimate_for_rebuild_gate(project, monkeypatch):
+    env = workspace.environment(project)
+    write(project, "Consumer/Leaf.lean", "def leaf := 2\n")
+    commit(project)
+    (project / ".lake/build/lib/lean/Consumer/Leaf.olean").write_bytes(b"")
+    argv = ["--project", str(project), "run", "--heavy-patterns", "Consumer.Leaf", "--",
+            "lake", "build", "Consumer.Leaf"]
+    with patch.object(prepare, "prepare", side_effect=lambda *a, **kw: outputs(project)) as restored, \
+            patch.object(workspace, "command_runtime_environment", return_value=env), \
+            patch.object(workspace, "_backend_command", side_effect=lambda argv, *a, **kw: argv), \
+            patch.object(workspace.supervisor, "run", return_value=subprocess.CompletedProcess([], 0)) as child:
+        assert workspace.cli_main(argv) == 0
+    restored.assert_called_once()
+    child.assert_called_once()
+
+
+def test_root_restoration_uses_the_same_verified_cache_candidate_in_all_entry_points(project, monkeypatch, capsys):
+    from qatlib_env import artifact_state, doctor
+
+    write(project, "lake-cache.toml",
+          '[cache]\ndefaultService="sample"\n[[cache.service]]\nname="sample"\n'
+          'revisionEndpoint="https://cache.example.test"\n')
+    commit(project)
+    env = workspace.environment(project)
+    cache = Path(env["LAKE_CACHE_DIR"])
+    artifact, key = "0123456789abcdef.ltar", "fedcba9876543210"
+    keys = [key] + [f"{i:016x}" for i in range(len(list((project / "Consumer").rglob("*.lean"))) - 1)]
+    manifest = '"2026-03-17"\n' + "".join(json.dumps([k, artifact]) + "\n" for k in keys)
+
+    def fetch(url, destination, *_):
+        destination.write_text(manifest)
+        return "200"
+
+    monkeypatch.setattr(prepare, "_fetch", fetch)
+    monkeypatch.setattr(prepare, "_restore_artifacts",
+                        lambda *args: write(cache, "artifacts/" + artifact, "archive"))
+    mapping = f"outputs/Consumer/{key}.json"
+
+    def register(*args):
+        for k in keys:
+            write(cache, f"outputs/Consumer/{k}.json", json.dumps({"data": artifact}))
+
+    monkeypatch.setattr(prepare, "_register_mappings", register)
+    output = project / ".lake/build/lib/lean/Consumer/Leaf.olean"
+    output.write_bytes(b"")
+    prepare.restore_repository(project, project, env)
+    assert artifact_state.root_candidate(project, env)[0] == "exact"
+    assert prepare.cold_modules(project, env) == 0
+    assert budget.estimate(project, ["Consumer.Leaf"], env=env)["warm_modules"] == 1
+    prefix = Path(env["QATLIB_REAL_SYSROOT"])
+    for executable in ("lean", "lake"):
+        write(prefix, f"bin/{executable}{'.exe' if os.name == 'nt' else ''}", "fixture")
+    assert doctor.run(project, env, source=None, as_json=True, verify_cache=True) == 0
+    assert json.loads(capsys.readouterr().out)["builds"][0]["verified_cache_candidate"]
+    write(cache, mapping, '{"data":"1111111111111111.ltar"}')
+    assert artifact_state.root_candidate(project, env)[0] == "none"
+    assert prepare.cold_modules(project, env) == 1
+    write(cache, mapping, json.dumps({"data": artifact}))
+    write(project, "Consumer/Leaf.lean", "def edited := 2\n")
+    assert artifact_state.root_candidate(project, env)[0] == "none"
+
+
+def test_host_admission_reprobes_without_rescanning_graph(project, monkeypatch, capsys):
+    headroom = 342 * resources.MIB
+    host = resources.HostResources(64 * resources.GIB, 64 * resources.GIB, 4, 4, headroom)
+    ready = resources.HostResources(64 * resources.GIB, 64 * resources.GIB, 4, 4, 16 * resources.GIB)
+    monkeypatch.setattr(resources, "probe_resources", lambda: host)
+    sleeps = []
+
+    def sleep(seconds):
+        nonlocal host
+        sleeps.append(seconds)
+        host = ready
+
+    monkeypatch.setattr(admission, "time", SimpleNamespace(monotonic=lambda: 0, sleep=sleep))
+    with admission.waiting(5), patch.object(budget, "SourceGraph", wraps=budget.SourceGraph) as graph, \
+            patch.object(workspace, "command_runtime_environment", side_effect=lambda p, env, cmd: env), \
+            patch.object(workspace.supervisor, "run", return_value=subprocess.CompletedProcess([], 0)):
+        workspace.run(["lake", "build", "Consumer.Leaf"], cwd=project)
+        graph.assert_called_once()
+    assert sleeps == [1]
+    assert "host has 342MiB available" in capsys.readouterr().err
+
+
+def test_pool_wait_acquires_a_real_lease_when_capacity_returns(tmp_path, monkeypatch):
+    ledger = tmp_path / "pool"
+    instance = pool.Pool(state_dir=ledger, budget_mib=4096, budget_cpu=1)
+    held = instance.acquire(4096)
+    monkeypatch.setattr("qatlib_env.locations.pool_paths", lambda env: (ledger, ledger, ledger))
+    monkeypatch.setattr(admission, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: instance.release(held)))
+    env = {"QATLIB_POOL_BUDGET_MIB": "4096", "QATLIB_POOL_CPU": "1"}
+    with admission.waiting(0), pytest.raises(admission.ResourceError), workspace._pool_scope(env, building=True):
+        pytest.fail("zero wait must not run while the pool is busy")
+    with admission.waiting(5), workspace._pool_scope(env, building=True):
+        assert instance.status()["used_cpu"] == 1
+    assert instance.status()["used_cpu"] == 0
+
+
+def test_pool_lease_checks_identity_without_sending_signals(monkeypatch):
+    monkeypatch.setattr(pool.os, "kill", lambda *args: pytest.fail("lease scan sent a signal"))
+    monkeypatch.setattr(pool, "_identity", lambda pid: "creation-identity")
+    lease = pool.Lease("token", os.getpid() + 1, "creation-identity", 2048, 1, 100, "fixture")
+    assert lease.alive(now=101)
+    assert not lease.alive(now=191)
+
+
+def test_pool_heartbeat_failure_reaches_supervised_command(monkeypatch, capsys):
+    class ImmediateHeartbeat(threading.Thread):
+        def start(self):
+            self.run()
+
+    instance = SimpleNamespace(
+        acquire=lambda *a, **kw: object(),
+        release=lambda lease: None,
+        heartbeat=lambda lease: (_ for _ in ()).throw(RuntimeError("lease disappeared")),
+        ttl=3,
+    )
+    monkeypatch.setattr(pool, "Pool", lambda **kw: instance)
+    monkeypatch.setattr(workspace.threading, "Thread", ImmediateHeartbeat)
+    with pytest.raises(admission.ResourceControlError, match="lease was lost"), \
+            workspace._pool_scope({}, building=True) as verify:
+        verify()
+    assert "QATLIB_LEASE_LOST lease disappeared" in capsys.readouterr().err
+
+
+def test_wait_deadline_bounds_retries(monkeypatch):
+    now = 0
+    sleeps = []
+
+    def sleep(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    def busy():
+        raise admission.ResourceBusy("test contention")
+
+    monkeypatch.setattr(admission, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    attempts = iter((False, True))
+
+    def recover():
+        if not next(attempts):
+            busy()
+
+    with admission.waiting(2.5):
+        admission.retry(recover)
+        with pytest.raises(admission.AdmissionTimeout, match="1.5s"):
+            admission.retry(busy)
+    assert sleeps == [1, 1, 0.5]
+
+
+def test_wait_does_not_retry_hard_pool_limits(project, monkeypatch):
+    monkeypatch.setattr(admission, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: pytest.fail("unexpected wait")))
+    with admission.waiting(5), pytest.raises(budget.AdmissionError):
+        budget.admit(project, ["Consumer.Leaf"], cli={"local_pool_mib": 1024}, allow_local_heavy=True)
+
+
+def test_ci_restores_before_estimating_and_waiting(project, monkeypatch):
+    monkeypatch.chdir(project)
+    host = resources.HostResources(64 * resources.GIB, 64 * resources.GIB, 4, 4, 342 * resources.MIB)
+    available = resources.HostResources(64 * resources.GIB, 64 * resources.GIB, 4, 4, 16 * resources.GIB)
+    events = []
+
+    def sleep(seconds):
+        nonlocal host
+        events.append(("wait", seconds))
+        host = available
+
+    monkeypatch.setattr(resources, "probe_resources", lambda: host)
+    monkeypatch.setattr(admission, "time", SimpleNamespace(monotonic=lambda: 0, sleep=sleep))
+    monkeypatch.setattr(prepare, "prepare", lambda *a, **kw: events.append("prepare"))
+    def build(project, env, *args):
+        events.append("build")
+        workspace.run(["lake", "build", "Consumer.Leaf"], cwd=project, env=env)
+
+    monkeypatch.setattr(ci, "_build_prepared", build)
+    monkeypatch.setattr(workspace, "command_runtime_environment", lambda p, env, cmd: env)
+    monkeypatch.setattr(workspace.supervisor, "run",
+                        lambda *a, **kw: subprocess.CompletedProcess([], 0))
+    assert ci.cli_main(["build", "--allow-local-heavy", "--wait-admission", "1200"]) == 0
+    assert events == ["prepare", "build", ("wait", 1)]
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "forever"])
+def test_invalid_wait_seconds_are_usage_errors(value):
+    for cli, args in [(workspace.cli_main, ["run"]), (ci.cli_main, ["build"])]:
+        with pytest.raises(SystemExit) as error:
+            cli([*args, "--wait-admission", value])
+        assert error.value.code == 2
+
+
+@pytest.mark.parametrize(("error", "status", "category"), [
+    (admission.ResourceBusy("pool full"), 75, "resource_admission"),
+    (admission.HostMemoryBusy("low headroom"), 75, "resource_admission"),
+    (admission.ResourceError("static budget too small"), 1, "resource_admission"),
+    (admission.ResourceControlError("hard limits unavailable"), 1, "resource_admission"),
+    (prepare.CacheError("bad archive\nmore lines"), 69, "cache_admission"),
+    (subprocess.CalledProcessError(3, ["lake", "--no-build", "lean", "Probe.lean"]), 69, "cache_admission"),
+    (subprocess.CalledProcessError(1, ["lake", "--no-build", "lean", "Probe.lean"]), 1, "lean_failed"),
+    (subprocess.CalledProcessError(1, ["lake", "test"]), 1, "lean_failed"),
+    (subprocess.CalledProcessError(75, ["python", "test.py"]), 1, "command_failed"),
+])
+def test_cli_reports_exit_category_in_one_stderr_record(error, status, category, monkeypatch, capsys):
+    def fail(_argv):
+        raise error
+
+    for module in (workspace, ci):
+        monkeypatch.setattr(module, "main", fail)
+        assert module.cli_main([]) == status
+        summaries = [line for line in capsys.readouterr().err.splitlines() if line.startswith("QATLIB_RESULT ")]
+        record, = summaries
+        result = json.loads(record.removeprefix("QATLIB_RESULT "))
+        assert (result["category"], result["retryable"]) == (category, status == 75)
 
 
 @pytest.mark.parametrize("document", [
@@ -281,7 +621,7 @@ def test_active_pool_cannot_be_raised_by_second_caller(tmp_path):
     lease = first.acquire(2048, 1)
     try:
         larger = pool.Pool(budget_mib=32768, budget_cpu=8, state_dir=tmp_path)
-        with pytest.raises(pool.PoolCapacityError): larger.acquire(8192, 4)
+        with pytest.raises(pool.PoolBusyError): larger.acquire(8192, 4)
     finally:
         first.release(lease)
 
@@ -293,10 +633,9 @@ def test_active_pool_cannot_be_raised_by_second_caller(tmp_path):
     ["elan", "run", "leanprover/lean4:v4.35.0", "lake", "build"]])
 def test_no_prepare_and_policy_local_do_not_bypass_admission(project, command):
     write(project, "Consumer/Leaf.lean", "import Missing.Module\ndef leaf := 1\n")
-    with patch.object(workspace, "environment") as environment, patch.object(workspace, "run") as run:
+    with patch.object(workspace, "_managed_child") as child:
         assert workspace.cli_main(["--project", str(project), "run", "--no-prepare", "--policy", "local", "--", *command]) == 1
-        run.assert_not_called()
-        environment.assert_not_called()
+        child.assert_not_called()
 
 
 @pytest.fixture
@@ -372,13 +711,13 @@ def test_native_cache_only_admission_and_phase_json(fresh_worktree, monkeypatch,
     assert "cold_limit" in rejected.err and not calls
 
     command = ["lake", "--no-build", "lean", "Check.lean"]
-    assert lean_tools([*base_args, *command]) == bool(native_status)
+    assert lean_tools([*base_args, *command]) == (69 if native_status else 0)
     result = capfd.readouterr()
     report = json.loads(result.out)
     assert report["status"] == ("error" if native_status else "ok")
     assert set(report["phase_timings"]) == set(diagnostics.PHASES)
     assert all(value >= 0 for value in report["phase_timings"].values())
-    assert calls == [command]
+    assert len(calls) == 1 and Path(calls[0][0]).stem == "lake" and calls[0][1:] == command[1:]
     assert "native Lake output" in result.err and "cold_limit" not in result.err
 
 
@@ -435,8 +774,8 @@ def test_real_lake_materializes_shared_artifact_in_new_worktree(tmp_path, monkey
     if os.name != "posix":
         pytest.skip("the test uses the POSIX managed compiler overlay")
     toolchain = "leanprover/lean4:v4.35.0"
-    prefix = diagnostics.toolchain_prefix(toolchain, {"ELAN_HOME": os.environ.get(
-        "ELAN_HOME", str(Path.home() / ".elan"))})
+    elan_home = os.environ.get("ELAN_HOME", str(Path.home() / ".elan"))
+    prefix = diagnostics.toolchain_prefix(toolchain, {"ELAN_HOME": elan_home})
     lake = prefix / "bin/lake"
     if not lake.is_file():
         pytest.skip("the pinned Lean 4.35.0 toolchain is not installed")
@@ -455,10 +794,16 @@ def test_real_lake_materializes_shared_artifact_in_new_worktree(tmp_path, monkey
     commit(project)
     tree = tmp_path / "linked"
     git(project, "worktree", "add", "-q", "--detach", str(tree))
-    for variables in config.ENV_FIELDS.values():
-        for variable in variables:
-            monkeypatch.delenv(variable, raising=False)
-    monkeypatch.setenv("QATLIB_HOME", str(tmp_path / "home"))
+    for variable in tuple(os.environ):
+        if variable.startswith(("QATLIB_", "QATLAS_", "LAKE_", "LEAN_")):
+            monkeypatch.delenv(variable)
+    monkeypatch.delenv("ELAN_TOOLCHAIN", raising=False)
+    monkeypatch.setenv("ELAN_HOME", elan_home)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("QATLIB_HOME", str(tmp_path / "qatlib"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("QATLIB_REAL_LEAN", str(prefix / "bin/lean"))
     monkeypatch.setenv("LAKE_CACHE_DIR", str(tmp_path / "shared"))
     monkeypatch.setenv("LAKE_ARTIFACT_CACHE", "true")
@@ -467,10 +812,11 @@ def test_real_lake_materializes_shared_artifact_in_new_worktree(tmp_path, monkey
 
     base = ["env", "run", "--project", str(tree), "--json", "--max-cold-modules", "0", "--"]
     command = [*base, str(lake), "--no-build", "lean", "Check.lean"]
-    assert lean_tools(command) == 1
+    assert lean_tools(command) == 69
     cold = capfd.readouterr()
     assert "cold_limit" not in cold.err
     assert json.loads(cold.out)["status"] == "error"
+    assert (tmp_path / "state/qatlib-env/pool/ledger.json").is_file()
     artifact = ".lake/build/lib/lean/Example/Seed.olean"
     assert not (tree / artifact).exists()
 
@@ -482,6 +828,14 @@ def test_real_lake_materializes_shared_artifact_in_new_worktree(tmp_path, monkey
     assert (tree / artifact).read_bytes() == (project / artifact).read_bytes()
     assert lean_tools(command) == 0
     assert json.loads(capfd.readouterr().out)["cache"]["classification"] == "warm_worktree"
+    from qatlib.cli import main as qatlib
+    assert qatlib(["check", "Check.lean", "--project", str(tree), "--no-prepare", "--json",
+                   "--", "-DmaxRecDepth=2048"]) == 0
+    assert json.loads(capfd.readouterr().out)["stages"] == {"lean": "passed"}
+    write(tree, "Check.lean", "module\npublic import Example.Seed\nexample : savedValue = 0 := rfl\n")
+    assert lean_tools(command) == 1
+    result = capfd.readouterr()
+    assert "lean_failed" in result.err
 
 
 def test_check_is_a_full_gate_and_rejects_before_preparation(project):
@@ -551,14 +905,24 @@ def test_failed_process_callback_reaps_started_child():
     assert children[0].poll() is not None
 
 
-def test_explicit_full_gate_keeps_limits_for_a_small_target(project):
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux cgroup fallback")
+def test_explicit_full_gate_warns_when_linux_cgroup_limits_are_unavailable(project, capsys, monkeypatch):
+    monkeypatch.delenv("QATLIB_USE_SYSTEMD_SCOPE", raising=False)
     with patch.object(workspace, "command_runtime_environment", side_effect=lambda p, e, a: e), \
          patch("qatlib_env.backends.linux.systemd_available", return_value=False), \
          patch("qatlib_env.backends.linux.enclosing_cgroup_limits", return_value=None), \
-         patch.object(workspace.supervisor, "run") as child:
+         patch.object(workspace.supervisor, "run", return_value=subprocess.CompletedProcess([], 0)) as child:
+        assert workspace.cli_main(["--project", str(project), "run", "--no-prepare", "--full-gate",
+                                   "--allow-local-heavy", "--", "lake", "build", "Consumer.Leaf"]) == 0
+        child.assert_called_once()
+        assert child.call_args.kwargs["abort"] is not None
+        assert "no verified cgroup v2" in capsys.readouterr().err
+        child.reset_mock()
+        monkeypatch.setenv("QATLIB_USE_SYSTEMD_SCOPE", "1")
         assert workspace.cli_main(["--project", str(project), "run", "--no-prepare", "--full-gate",
                                    "--allow-local-heavy", "--", "lake", "build", "Consumer.Leaf"]) == 1
         child.assert_not_called()
+        assert '"retryable": false' in capsys.readouterr().err
 
 
 def test_heavy_permission_cannot_disable_timeouts(project):
@@ -569,6 +933,7 @@ def test_heavy_permission_cannot_disable_timeouts(project):
         child.assert_not_called()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux systemd controller")
 def test_allowed_cli_preserves_pool_controller_and_timeouts(project):
     with patch.object(workspace, "command_runtime_environment", side_effect=lambda p, e, a: e), \
          patch("qatlib_env.backends.linux.systemd_available", return_value=True), \
@@ -583,6 +948,7 @@ def test_allowed_cli_preserves_pool_controller_and_timeouts(project):
     assert "allow_local_heavy" not in child.call_args.kwargs["env"]
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux systemd controller")
 def test_missing_controller_or_disabled_scope_cannot_be_bypassed(project):
     with patch("qatlib_env.backends.linux.systemd_available", return_value=False), \
          patch("qatlib_env.backends.linux.enclosing_cgroup_limits", return_value=None):
@@ -644,7 +1010,7 @@ def test_remote_probe_is_opt_in_and_does_not_reduce_cold_count(project):
 @pytest.mark.parametrize("http,expected", [("200", "reachable"), ("404", "missing"), ("403", "unknown")])
 def test_remote_manifest_transport_uses_stdin_and_writes_nothing(project, http, expected):
     write(project, "lake-cache.toml", '[cache]\ndefaultService="fixture"\n[[cache.service]]\nname="fixture"\nrevisionEndpoint="https://cache.test/revisions"\ns3Auth="read:fixture-secret"\n')
-    body = '"2026-03-17"\n["input", "0123456789abcdef.olean"]\n'
+    body = '"2026-03-17"\n["0000000000000001", "0123456789abcdef.olean"]\n'
     before = {str(p) for p in project.rglob("*")}
     with patch.object(budget.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=body + "\nHTTP=" + http)) as transfer:
         response = budget.remote_cache(project, "a"*40, config.EnvConfig(repository="sample/library"))
@@ -653,3 +1019,99 @@ def test_remote_manifest_transport_uses_stdin_and_writes_nothing(project, http, 
     assert "fixture-secret" in transfer.call_args.kwargs["input"]
     assert "fixture-secret" not in json.dumps(response)
     assert {str(p) for p in project.rglob("*")} == before
+
+
+def test_full_reservation_never_uses_an_import_or_artifact_estimate(project):
+    with patch.object(budget.SourceGraph, "add_package", side_effect=AssertionError), \
+         patch.object(budget.SourceGraph, "add_toolchain", side_effect=AssertionError):
+        plan = budget.admit(project, ["Consumer"], allow_local_heavy=True, reserve_full_budget=True)
+    assert plan["full_gate"] and plan["allow_local_heavy"]
+    assert plan["cold_or_rebuild_modules"] is None and plan["warm_modules"] is None
+    assert plan["estimated_peak_mib"] == 4096 and plan["estimate_basis"]["reservation"] == "all_slots"
+    assert plan["reasons"] == [{"code": "full_gate"}]
+
+
+def test_full_reservation_keeps_permissions_limits_and_locked_dependencies(project):
+    options = {"allow_local_heavy": True, "reserve_full_budget": True}
+    with pytest.raises(admission.ResourceError):
+        budget.admit(project, reserve_full_budget=True)
+    with pytest.raises(admission.ResourceError):
+        budget.admit(project, policy="cloud", **options)
+    for cli in ({"local_pool_mib": 1024}, {"local_pool_cpu": 1}, {"heavy_patterns": ["*"]}):
+        with pytest.raises(budget.AdmissionError):
+            budget.admit(project, cli=cli, **options)
+    write(project, "lake-manifest.json", json.dumps({"packages": [{"name": "Absent", "rev": "a"*40}]}))
+    with pytest.raises(admission.ResourceError, match="locked dependencies"):
+        budget.admit(project, **options)
+
+
+def test_reservation_cannot_start_preparation_without_permission(project):
+    with patch.object(prepare, "prepare") as bootstrap:
+        assert workspace.cli_main(["--project", str(project), "run", "--reserve-full-budget",
+                                   "--", "lake", "build", "Consumer.Leaf"]) != 0
+        bootstrap.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX compiler overlay")
+def test_lake_worker_count_is_independent_of_lean_threads(project):
+    from qatlib.env import compiler
+
+    base = resources.resolve_config(project, {"jobs": 3, "lean_threads": 1}).environment(os.environ)
+    env = compiler.environment(project, base)
+    assert env["LEAN_NUM_THREADS"] == "3"
+    assert env["QATLIB_LEAN_THREADS"] == "1"
+    with patch.dict(os.environ, env), patch.object(sys, "argv", ["lean", "Consumer.lean"]), \
+         patch.object(os, "execve") as execute:
+        compiler.main()
+    _, args, child = execute.call_args.args
+    assert "-j1" in args and child["LEAN_NUM_THREADS"] == "1"
+
+
+@pytest.mark.parametrize("failure", [None, subprocess.CalledProcessError(1, "lake"), KeyboardInterrupt()])
+def test_checkpoint_on_failure_preserves_failures_and_cancellations(project, failure):
+    with budget.permission(True), patch.object(workspace, "_managed_child",
+            side_effect=failure, return_value=SimpleNamespace(stdout="ok")), \
+         patch("qatlib.env.checkpoint.has_new_trace", return_value=True), \
+         patch("qatlib.env.checkpoint.capture", return_value={}) as save:
+        if failure is None:
+            assert workspace.run(["lake", "build"], cwd=project, checkpoint_on_failure=True) == "ok"
+            save.assert_not_called()
+        else:
+            with pytest.raises(type(failure)):
+                workspace.run(["lake", "build"], cwd=project, checkpoint_on_failure=True)
+            save.assert_called_once()
+
+
+def test_no_new_trace_avoids_archive_io_without_certifying_history(project, capsys):
+    from qatlib.env import checkpoint
+    for trace in (project / ".lake/build").rglob("*.trace"):
+        os.utime(trace, (1, 1))
+    with budget.permission(True), patch.object(workspace, "_managed_child", return_value=SimpleNamespace(stdout="ok")), \
+         patch.object(checkpoint, "capture") as save:
+        workspace.run(["lake", "build"], cwd=project)
+        save.assert_not_called()
+        receipt = json.loads(capsys.readouterr().err.split("LOCAL_CHECKPOINT ")[1])
+        assert receipt["status"] == "unchanged" and "identity" not in receipt
+    assert checkpoint.has_new_trace(project, 1)
+
+
+def test_corrupt_replaced_entry_cannot_be_silently_merged(project, tmp_path):
+    from qatlib.env import checkpoint
+    import zipfile
+
+    path = tmp_path / "old.zip"
+    with zipfile.ZipFile(path, "w") as old:
+        old.writestr("lib/a", b"corrupt")
+    for replaced in (set(), {"lib/a"}):
+        with zipfile.ZipFile(path) as old, zipfile.ZipFile(tmp_path / "new.zip", "w") as new:
+            with pytest.raises(ValueError, match="corrupt local checkpoint artifact"):
+                checkpoint._carry_forward(old, {"lib/a": "0"*64}, new, {"files": {}}, replaced)
+            with pytest.raises(ValueError, match="unsafe path"):
+                checkpoint._carry_forward(old, {"../a": "0"*64}, new, {"files": {}}, replaced)
+
+
+def test_direct_lean_run_preserves_program_arguments():
+    from qatlib.env.compiler import compiler_command
+    script = ["--run", "get_cache.lean", "--plan", "Qatlib.Leaf", "-j", "data"]
+    assert compiler_command(["lean", *script], jobs=2, memory_mib=4096) == [
+        "lean", "-j", "2", "-M", "4096", *script]

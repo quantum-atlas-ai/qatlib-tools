@@ -6,4 +6,4 @@
 
 <!-- List the checks you ran, their results, and any relevant gaps. -->
 
-<!-- For protected contract changes, start in draft and follow DESIGN.md. -->
+<!-- For changes to core principles or domain terminology, follow docs/adr/README.md and GLOSSARY.md. -->

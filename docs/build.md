@@ -4,9 +4,11 @@
 
 构建后的公理白名单、零 `sorry` 门禁、下游接口检查与内核重放见 [Lean 证明复核与公理审计](verification.md)。
 
-本页作为按主题查阅的参考手册。若想在第二棵工作树中完整实操一次依赖计划、环境准备、模块构建、单文件检查与清理预览，请从[在 Lean 仓库里打开第二棵工作树](worktrees.md)开始。首次下载 Lean 工具链或编译依赖的耗时说明见[五分钟验证](quickstart.md)末尾，该步骤独立于命令行工具本身的安装验证。
+本页作为按主题查阅的参考手册。若想在第二棵工作树或 Orca 工作区中完整实操一次依赖准备、模块构建与单文件检查，请从[在 Lean 仓库里打开第二棵工作树](worktrees.md)开始。首次下载 Lean 工具链或编译依赖的耗时说明见[五分钟验证](quickstart.md)末尾。
 
-跨仓共享编译工件或文档快照时，见 [Cloudflare R2 跨仓缓存](r2-cache.md)。排查下载、恢复与重编的耗时，见 [Actions 阶段计时与缓存回退](actions-timing.md)。
+<!-- diagram:worktree-cache -->
+
+跨仓共享编译工件或文档快照时，见 [Cloudflare R2 跨仓缓存](r2-cache.md)。排查下载、恢复与重编的耗时，见 [Actions 阶段计时与缓存回退](actions-timing.md)。多工作树原生缓存实测数据与同机混部边界见[跨工作树资源治理与同机复用](resource-governance.md)。
 
 <a id="lakefile"></a>
 
@@ -57,22 +59,112 @@ globs = ["MyLib.*"]
 
 ## 增量编译与单文件检查
 
-执行 `lake build <Module>` 时，Lake 会严格基于源码的导入拓扑与输入跟踪哈希，自底向上构建目标模块及其整条依赖链。凡是本地或缓存中已经存在且与当前输入严格匹配的编译产物，都会被直接复用，从而实现高效的增量编译。但在工程实践中需要注意：如果文件中随意导入了顶层聚合模块，往往会导致单文件的语法或类型检查被迫牵扯并构建几乎整个库。因此建议日常仅保留必要的叶子模块导入；在动手编译前，可先通过 `qatlib-env plan <Module>` 查看潜在的冷模块数量、受波及的反向依赖链路以及依赖锁状态，评估并选定最合理的构建范围。
+执行 `qatlib build <Module>`（底层调用受管 `lake build <Module>`）时，Lake 会严格基于源码的导入拓扑与输入跟踪哈希，自底向上构建目标模块及其整条依赖链。凡是本地或共享缓存中已经存在且与当前输入严格匹配的编译产物，都会被直接复用。但在工程实践中，如果文件随意导入顶层聚合模块，单文件检查往往会牵扯并构建几乎整个库。建议日常仅保留必要的叶子模块导入，动手编译前先运行 `qatlib doctor --json` 核对锁定工具链、依赖锁、共享池容量与估算范围。
 
-当仅需要快速校验单个正在编辑的文件时，推荐使用 `lake --no-build lean <File.lean>`。该命令指示 Lake 按照当前项目的依赖拓扑与环境配置搭建好运行时导入上下文，随后直接利用现存的依赖产物对指定文件进行类型检查。如果当前依赖链上存在尚未构建的产物，该命令会直接报错退出，避免隐式触发耗时的级联构建。遇到这种情况时，可先通过 `qatlib-env run -- lake build <Module>` 定向补齐前置依赖产物，然后再执行 `qatlib-env run -- lake --no-build lean <File.lean>` 快速完成目标文件的检查。此外，在开启了共享缓存的体系下，切忌直接运行裸 `lean` 二进制或仅依靠遍历本地 `.lake/build` 目录排查产物，这类做法极易遗漏 Lake 已在全局共享缓存中纳管的工件。
+当仅需要快速校验单个正在编辑的文件时，推荐使用 `qatlib check <File.lean> --no-prepare`（底层运行受管 `lake --no-build lean <File.lean>`，语义 Lean 参数可置于 `--` 之后）。若依赖链上存在尚未构建的产物，命令立即返回退出码 `69` 而不是隐式触发级联冷编；此时先用 `qatlib build <Module>` 定向补齐前置依赖，再回到 `qatlib check <File.lean> --no-prepare` 快速复核。若需对一组模块一并运行构建与范围 EnvLint，执行 `qatlib check --module <Mod...>`。开启共享缓存后，切忌直接运行裸 `lean` 二进制或仅凭遍历本地 `.lake/build` 判断产物是否就绪。
 
 [Lake v4.35 命令实现](https://github.com/leanprover/lean4/blob/v4.35.0/src/lake/Lake/CLI/Main.lean)
 
-### 编辑时复用 Lean 服务器
+<a id="qatlib-run"></a>
 
-在 Unix 上，先准备工作树并编译文件所需的依赖。每次保存后运行
-`qatlib-lsp check File.lean`（兼容 `qatlib-env check --server File.lean`），即可通过与 `qatlib-env server-check`
-共用的工作树常驻服务获取 JSON 诊断。服务空闲时仍持有共享池租约。
-用 `qatlib-lsp status` 查看状态，或用 `qatlib-lsp stop`
-立即释放租约。导入、lint、构建和内核审计仍通过普通 `qatlib-env check`
-执行。Windows 上可使用上面的 Lake 单文件检查命令。
+### 受控执行自定义命令（`qatlib run`）
 
-Lean LSP 实现在独立的 `qatlib_lsp` Python 包中；保留原 `qatlib-env server` / `server-check` 入口，复用同一个工作树 daemon 和共享资源池。Lake 工程通过原生 `lake serve` 启动，以保留 Lake 的文件设置与依赖处理。固定公开 Qatlib 快照的远程编译与公理审计见[远程 verifier](verification.md#remote-verifier)，它与这里的本地编辑诊断是两条独立入口。
+标准模块构建、单文件校验与项目内建 lint/test 应继续使用 `qatlib build` 与 `qatlib check`。当仓库在标准检查之外还需要运行自定义审计、IR/C 导出或数值探针脚本（例如 `lake env bash ...` 或 `lake env python3 ...`），并且希望与所有 `build`/`check` 共享同一本机算力池、断租止损、进程树收割与逐任务硬限额时，使用 `qatlib run`：
+
+```bash
+qatlib run -C . --cpu 1 --memory-mib 4096 --timeout 1500 --wait-admission 600 -- \
+  lake env bash scripts/verify-ir.sh
+```
+
+- **显式参数与默认值**：必须在命令前写明 `--`（分隔符后所有参数直接按 `argv` 启动，不隐式套 shell）；支持 `-C DIR`（默认当前目录）、`--profile`、`--cpu`（默认 `1`）、`--memory-mib`（默认 `4096`，下限 `2048`）、`--timeout`（默认 `300` 秒）与 `--wait-admission`；外层若已设 `QATLIB_STAGE_DEADLINE`，仍会共同收紧等待与运行期限。
+- **零隐式准备与运行环境注入**：当 `-C` 目录含 `lean-toolchain` 时，自动注入已安装锁定工具链、缓存环境变量与适用的 POSIX 编译器限额 overlay，但**绝不**隐式执行 `prepare`、拉取网络或发布远端缓存（前置依赖须先由 `qatlib prepare` 就绪）。显式放行 `lake env ...`，同时拒绝顶层裸 `lake build`（无目标）与 `lake lint`/`lake test`（返回 `2` 并提示改用 `build`/`check`）。
+- **严格逐任务硬限额（不做假保护）**：`--cpu` 与 `--memory-mib` 只设定本次任务上限，不扩大本机池。Linux 须成功创建经校验的逐任务 `systemd` 用户 scope（受管 Runner 上请确认该 scope 保留预期租户切片限制）；原生 Windows 复用 Job Object 硬限额与启动门（非空 `heavy_patterns` 按平台约定拒绝）；macOS 或无逐任务硬控制器的 Linux 环境在启动前诚实拒绝。切勿在 `qatlib run` 的子脚本里再嵌套调用 `qatlib build`/`check`/`run`，以免二次申请同一本机池租约导致互等。
+- **透传与退出码**：不支持 `--json`，`stdin`/`stdout`/`stderr` 与可观察子进程退出码原样透传（POSIX 信号归一为 `128 + signal`）；控制面自身退出（用法错误 `2`、池忙/等超时 `75`、工具链缺失 `78`、监督器超时 `124`）通过 `stderr` 诊断与业务脚本退出区分。
+
+### CI 资源等待与结构化失败结果
+
+在实际构建或门禁命令上设置排队等待时间，准入时直接向共享池申请租约：
+
+```bash
+qatlib prepare --profile ci --wait-admission 1200 --json
+qatlib build --profile ci --no-prepare --allow-local-heavy --wait-admission 1200
+qatlib check --full --profile ci --no-prepare --allow-local-heavy --wait-admission 1200
+```
+
+`--wait-admission SECONDS` 是同一次调用内等待宿主可用内存及池租约的累计上限（`0` 表示仅尝试一次；省略时宿主内存不足立即返回，池租约沿用 `QATLIB_POOL_WAIT_TIMEOUT` 默认 300 秒）。等待期间仍严格校验任务与池的硬上限及 CPU 配额。
+
+`qatlib prepare` 在恢复锁定缓存后，仅沿**根项目的传递导入闭包**核算冷模块（不把依赖包里未导入的测试文件算作冷模块）；锁定且工作区干净的依赖包在缓存命中后可跳过文件时间戳误判，最终是否免重编仍由 Lake 以 `depHash` 与 `--no-build` 校验。
+
+脚本与智能体可解析 `stderr` 中以 `QATLIB_RESULT ` 开头的单行 JSON（传 `--json` 时 `stdout` 同步输出结构化对象），按 `exit_code`、`category` 与 `retryable` 决策：
+
+| 退出码 | 类别 (`category`) | 含义 |
+| --- | --- | --- |
+| `75` | `resource_admission` | 本机构建池满或宿主可用内存暂时不足（`retryable: true`，适合配合 `--wait-admission` 重试） |
+| `69` | `cache_admission` | 缓存/锁/文档快照不可用或 `--no-build` 确认需要重编；若为明确远端传输超时则标记 `retryable: true` |
+| `78` | `toolchain_missing` | 缺少或未对齐 `lean-toolchain` 锁定版本（禁止经 Elan shim 后台隐式下载；须显式运行 `qatlib prepare --install-toolchain`） |
+| `1` | `resource_admission` | 重任务未经授权（需显式批准后传 `--allow-local-heavy`）、静态预算不足、所需硬限额不可用或失去租约 |
+| `1` | `command_failed` | Lean/Lake 编译、Lint、测试或公理审计失败，查看原始诊断 |
+| `124` | `timeout` | 单模块或阶段执行超时；取消保留信号对应退出码 |
+
+Linux 优先启用具备 CPU 与内存控制器的 systemd 用户 scope，也可使用满足预算的外层 cgroup v2 硬限额。需要强制硬限额时设置 `QATLIB_USE_SYSTEMD_SCOPE=1` 并在具备控制器的 Linux Runner 上执行。
+
+项目锁定了官方 Mathlib 时，运行 `qatlib cache get-mathlib Mathlib.Init` 可恢复这一个模块及其传递导入。命令会按现有锁文件物化缺失依赖。首次运行可能编译 Mathlib 的缓存客户端，仍使用本机资源池、进程超时和平台资源控制。公开 Git 依赖可通过 `--gh-proxy URL` 获取，使用 `--no-gh-proxy` 则停用 Qatlib 的 GitHub 前缀。
+
+### 已准备好依赖的大型本机构建
+
+本机重任务须先取得授权。如果已明确批准运行整个任务，且依赖已经准备好，可以按全部请求的资源准入，省去遍历导入图和打开大量构建记录的开销。在仓库根目录运行时，将 `MyLib` 换成实际的 Lake 目标。
+
+依赖已经就绪时，同一工作树内可以直接使用以下命令。第二个示例适用于需要显式预留并行资源的工作区入口。
+
+```bash
+qatlib build --no-prepare --allow-local-heavy --no-checkpoint-save MyLib
+```
+
+```bash
+python -m qatlib.env.workspace run --no-prepare --allow-local-heavy --reserve-full-budget \
+  --no-checkpoint-save --jobs 2 --lean-threads 2 --memory-budget 16GiB \
+  --json -- lake build MyLib
+```
+
+- `--reserve-full-budget` 检查 Git 工作树和依赖锁，按请求的全部并行进程及最多可能同时运行的重任务计算资源。依赖不匹配、策略仅允许云端或资源不足时会停止。共享池租约、CPU 和内存上限、超时以及 Lake 构建记录核验仍然生效。未估算的缓存数量记为 `null`。需要冷模块与反向依赖统计时使用默认路径。
+- POSIX 下受控 Lake 调度线程数取自 `--jobs`，单个 Lean 进程的线程数取自 `--lean-threads`，内存预算按进程数分配。若单个证明需要更多内存，先减少并行进程数重试。提高重任务并行上限不会增加单进程内存。
+- 已知少数 Lean 文件用量特别高时，可在 POSIX 编译器包装器显式选择按槽分配。给上述命令使用 `--jobs 6 --lean-threads 2 --memory-budget 36GiB --heavy-patterns '*LargeTable.lean' --heavy-jobs 1 --heavy-job-slots 3`。普通编译占一个槽并收到 6144 MiB 的 Lean 限额。匹配的编译先等待三个空槽，再收到 18432 MiB，最多同时运行一个，剩余三槽仍可分给其他任务。线程数不变。每个进程退出即归还槽，整个任务仍受 cgroup 或作业级控制器约束。默认每个重任务占一槽。启用多槽时必须提供匹配模式，每槽预算至少 2 GiB，槽权重不能大于总槽数。直接运行 Lean 和其他子命令只受其各自既有的控制方式约束。
+- 如果多个重任务排在普通模块之前，可在按槽分配的 POSIX 构建上加 `--lake-lookahead 3`。在上例中，Lake 可调度 9 个任务，实际编译仍共用 6 个槽位。6 个重任务同时提交时，首个重任务占 3 个槽，其余重任务等待，仍可调度 3 个普通任务。默认额外调度数为 0，上限为 `--jobs` 的值。仅在 `--heavy-job-slots` 大于 1 时启用。额外的包装进程也占用整组内存，超过调度窗口的连续重任务仍可能阻塞普通任务。
+- 同一工作树内反复修复证明时，使用 `--no-checkpoint-save`。成功、失败和中断后均跳过本次自动断点扫描与 ZIP 写入。保留该工作树的 `.lake/build` 和 Lake 缓存。修复后在原处重跑命令，由 Lake 根据输入和构建记录决定重编范围。切换工作树或删除产物时，本次运行不提供额外的 ZIP 恢复副本。该选项与 `--checkpoint-on-failure` 互斥。已有断点的恢复仍由准备阶段负责，依赖已就绪时可像上例一样加 `--no-prepare`。
+- `--checkpoint-on-failure` 让成功构建的产物保留在本工作树，省去额外归档。失败或中断时仍会尝试归档新完成的模块。需要在全新工作树恢复成功产物时请沿用默认策略。没有新的构建记录时，自动断点步骤返回 `unchanged`，不读取旧归档。恢复时仍会先核验归档内容再写入。
+- 磁盘繁忙时请依次执行依赖准备与编译。分别记录依赖检出、解压、准入、实际编译、断点处理时间。完整验收仍需构建、静态检查及内核审计。
+
+### 成对比较编译成本
+
+在同一运行器上准备两棵独立的临时工作树，分别执行同一份版本 1 增量基准清单并保存报告。按用例名配对，重复试次使用不同名称和同一分组。交替运行两棵工作树，保持缓存状态和资源限额相同。单次热缓存检查可使用以下清单。
+
+```json
+{
+  "schema_version": 1,
+  "measure_rss": true,
+  "measure_storage": false,
+  "cases": [
+    {
+      "name": "trial-1", "group": "register", "cwd": ".",
+      "cache": "warm", "change": "new_leaf",
+      "fingerprint_files": ["Check.lean"],
+      "commands": {"lean_check": ["lake", "--no-build", "lean", "Check.lean"]}
+    }
+  ]
+}
+```
+
+清单放在 Lake 配置旁。复制用例并将名称改为 trial-2 和 trial-3，即可满足默认最少三对样本的要求。只在常规资源控制下运行可信清单。以下示例给耗时比中位数和最大峰值内存比设定预算。
+
+```bash
+python -m qatlib.env.incremental_bench spec.json > candidate.json
+python -m qatlib.env.build_regression baseline.json candidate.json \
+  --phase lean_check --max-time-ratio 1.10 --max-rss-ratio 1.05
+```
+
+比值均为候选值除以基线值，示例阈值可以调整。检查 `lake_build` 时可设置 `--max-extra-modules 0`，拒绝日志中不同的 Built 模块数增加。工具记录命令与所选环境参数的摘要，硬件一致性和声明的缓存状态需要另行核实。Linux 下 GNU time 给出的峰值为单进程最大常驻内存，单位 KiB，不包括其他进程的并发用量。短试次可关闭磁盘清点，避免每次遍历完整构建目录。通过、超出预算、不可比的退出码分别为 0、1、2。缺失、失败或条件不一致的试次不会被静默舍弃。
+
+阶段只保留最后 128 KiB 诊断信息。模块统计同步读取完整字节流，按名称摘要去重，不写出模块名。即使 `output_truncated` 为真，仍可在 `stream_complete`、`built_stream.complete` 均为真且字节数相符时核对模块数。单行超过 128 KiB 或不同名称超过 131,072 个时停止计数，不能通过模块预算。旧格式的截断结果仍不可用。失败任务可保留已观察到的进度，但不能通过回归检查。静默模式可能隐藏构建事件，零条报告不能证明没有重编。
 
 <a id="cache-flags"></a>
 
@@ -99,9 +191,40 @@ Lean LSP 实现在独立的 `qatlib_lsp` Python 包中；保留原 `qatlib-env s
 
 在可写模式下，如果遇到冷编译（即缓存未命中），Lake 依然会先在本地编译生成相应产物，随后将构建生成的工件自动回写并登记到基于内容寻址的共享缓存池中。关闭全量恢复（即 `restoreAllArtifacts = false`）主要作用于后续命中缓存时的常规复用策略，它并不意味着所有构建产物都可以脱离本地磁盘——对于编辑器交互等必须依赖本地文件的目标（如 `.ilean`），Lake 仍会按需将其拉回本地。另外，如果远程仅命中了打包压缩的 `.ltar` 归档而缺少已解压的可直接解析工件，Lake 会先在当前工作树完成解压再继续后续处理；而在执行需要重新打包或对外发布工件的特定命令时，Lake 也可能会显式触发文件的本地落地恢复。
 
-在缓存存储路径方面，纯裸 Lake 运行依赖环境变量 `LAKE_CACHE_DIR` 决定实际存放路径，只要配置了非空路径，其优先级就高于自动探测到的工具链缓存或系统默认缓存；若显式将该变量传入空值，则会禁用系统级缓存发现机制，工作区将自动回退到 `.lake/cache` 局部目录。在日常工程实践中，`qatlib-env prepare` 与 `qatlib-env run` 命令会自动计算并导出规范的非空缓存目录，并将 `LAKE_ARTIFACT_CACHE=true` 注入为工作区默认值；同时有意保持恢复开关不作预设，以确保包级别的显式配置具有最高解释权。对于多工作树并行开发的宿主环境，强烈建议在项目根配置中明确写入 `enableArtifactCache = true` 与 `restoreAllArtifacts = false`；与此同时，务必仔细核对依赖项各自的显式配置以及当前执行账户的环境变量——因为一旦某个依赖仍保持只读模式或开启了全量恢复，该依赖的产物依然会在各个工作树中分别全量落盘，造成不必要的磁盘开销。
+在缓存存储路径方面，裸 Lake 与 `qatlib` 均遵循 `LAKE_CACHE_DIR` 的三态语义：**设为非空路径**时使用显式共享缓存目录；**未设置**时沿用 Elan 工具链缓存或系统默认缓存；**显式设为空字符串 `""`**时禁用共享缓存并回退至当前工作树的 `.lake/cache`。`qatlib prepare` 与 `qatlib build` 默认将 `LAKE_ARTIFACT_CACHE=true` 注入工作区默认值，同时保持 `LAKE_RESTORE_ARTIFACTS` 未预设，以确保包级显式配置拥有最高解释权。多工作树并行开发的仓库推荐在根包声明 `enableArtifactCache = true` 与 `restoreAllArtifacts = false`。
 
 [包配置](https://github.com/leanprover/lean4/blob/v4.35.0/src/lake/Lake/Config/PackageConfig.lean) · [解析顺序](https://github.com/leanprover/lean4/blob/v4.35.0/src/lake/Lake/Config/Monad.lean) · [工作区与缓存位置](https://github.com/leanprover/lean4/blob/v4.35.0/src/lake/Lake/Config/Workspace.lean) · [模块工件读写](https://github.com/leanprover/lean4/blob/v4.35.0/src/lake/Lake/Build/Module.lean)
+
+<a id="qatlib-module-cache"></a>
+
+### 在论文仓只恢复需要的 Qatlib 模块
+
+先安装项目指定的 Lean 工具链。在空目录中创建示例后，按模块恢复预编译产物，再检查生成的 Lean 文件。
+
+```bash
+qatlib init FirstCircuit
+qatlib cache get-qatlib -C FirstCircuit --with-mathlib Qatlib.Concepts.Circuit.Reversible.QuantumCircuit.ReversibleCopy.Bennett
+qatlib check -C FirstCircuit --no-prepare FirstCircuit.lean
+```
+
+已有论文仓可跳过第一步，在仓库根目录省略 `-C FirstCircuit`，将参数替换为该仓导入的一至多个完整模块名。命令要求 `lake-manifest.json` 已锁定官方 Qatlib Git 提交，允许按锁取回缺失的依赖源码。已有上游构件时可以省略 `--with-mathlib`。指定该选项会允许按需构建官方 Mathlib 缓存客户端，并向它请求 Qatlib 模块直接导入的 Mathlib 入口。Physlib、Archive 等其他边界需先准备。仅导入 Qatlib 根模块、指定 facet 或传入源文件名不属于此命令的范围。
+
+已有选定构件时，先通过 Lake 禁止下载和编译的本地检查。需要取件时，只接受指定版本或相同输入树的清单。工具登记完整的哈希映射，由 Lake 沿选定目标拉取构件。缺件时停止，保留错误并允许重复同一条命令。局部成功不会登记整包完成。常规 `qatlib prepare` 和 `qatlib init --prepare` 仍执行通用准备。
+
+#### 按整个项目的导入选择已签名构件
+
+当项目直接锁定官方 Qatlib 的完整 Git SHA，且本地已具备相同的上游 Git 依赖和编译环境时，可以一次性选择项目中全部静态消费者需要的模块。先从可信发行渠道取得验证回执、独立签名、未裁剪的 Lake 映射。另从独立的可信来源取得 Ed25519 公钥，核对指纹，将其放在项目之外。命令使用 OpenSSL 3 验签。缺少任一输入时不要生成替代证据。
+
+```bash
+# 在项目根运行，文件名对应本地保存的原始发行文件。
+qatlib cache get-qatlib --project-inputs --receipt "$RECEIPT" \
+  --signature "$SIGNATURE" --trusted-key "$PUBLIC_KEY" \
+  --plan-from "$FULL_MAPPING" --json
+```
+
+`--plan-from` 离线核对指定映射，列出直接导入、传递依赖、消费者文件、嵌入位置和摘要。去掉 `--plan-from "$FULL_MAPPING"` 后，工具核对远端完整映射，仅为闭包中缺失的 Qatlib 归档取件。原生内容哈希和签名回执中的 SHA-256 均须匹配。Lake 以禁止编译的模式核验目标，随后比对每个模块的已签名编译输出。已有本地构件仍须通过 Lake 和签名校验。普通整库准备和单独指定模块的命令保持原行为。
+
+范围包括 Git 工作区中全部已追踪及未忽略的 Lean 源文件，包括根、测试、示例与脚本。工具静态读取 Python 顶层的 Lean 字符串以及 `PROBE_SOURCE`、`LEAN_SOURCE` 和同名后缀变量。请把动态生成的消费者和其他语言中的代码先写成可见的 `.lean` 文件。无法解析的探针、忽略的 Lean 文件、聚合导入和依赖漂移会中止准备。项目模式要求 `lakefile.toml` 直接指定 Qatlib，依赖集合与 Qatlib 的上游锁一致。其他包的缓存仍需单独准备。结果中 `complete_revision` 始终为 `false`，全库验收仍应单独执行。
 
 <a id="cache-layout"></a>
 
@@ -110,20 +233,28 @@ Lean LSP 实现在独立的 `qatlib_lsp` Python 包中；保留原 `qatlib-env s
 | 缓存来源 | 核心数据流与存储拓扑 |
 | --- | --- |
 | Lake 本地工件缓存 | Lake 先利用构建输入哈希索引工件映射表，再根据内容哈希在全局共享目录中精准定位 `.olean`、IR 等体积庞大的二进制产物。在前文所述的“开放读写且关闭全量恢复”模式下命中缓存时，Lake 无需为每个工作树单独复制这些大文件。这种基于内容寻址的设计具备极佳的通用性，完全不依赖底层的 reflink 特性或跨卷硬链接能力。 |
-| `qatlib-env prepare` 的 R2 云端工件 | 各工作树严格按照清单文件分别检出各自的依赖源码。对于配置了 R2 远端缓存存储的包，系统会按照“精确提交哈希 → 兼容的同输入哈希映射 → 拓扑祖先候选”的顺序依次检索，并严格仅将服务端的 HTTP 404 响应判定为工件确实缺失。在完成现有与新下载工件的完整性校验后，将其解压安装至 `LAKE_CACHE_DIR/artifacts`，并调用 `lake cache add` 将其正式登记至 Lake 缓存索引中。此外，本地匹配的本机 checkpoint 也是一个独立的本地快速恢复来源。 |
-| Mathlib 专用生态缓存 | 通过 `lake exe cache get` 命令下载并解包 Mathlib 官方维护的专用编译归档。在标准的 Lake 依赖目录布局下，解包后的构建产物会被置于当前工作树的 `.lake/packages/mathlib/.lake/build/` 目录下。需要注意，压缩归档文件与解包产物会各自占用独立的磁盘空间。 |
+| `qatlib prepare` 的 R2 云端工件 | 各工作树严格按照清单文件分别检出各自的依赖源码，多棵工作树并发刷新 `QATLIB_PKG_MIRROR` 时按包单飞加锁。对于配置了 R2 远端缓存存储的包，系统按“精确提交哈希 → 兼容的同输入哈希映射 → 拓扑祖先候选”顺序检索，仅将 HTTP 404 判为缺失。校验现有与新下载对象完整性后安装至 `LAKE_CACHE_DIR/artifacts`，并调用 `lake cache add` 登记至 Lake 缓存索引。本地匹配的本机 checkpoint 作为独立的快速恢复来源。 |
+| Mathlib 专用生态缓存 | 通过 `lake exe mathlib/cache get` 命令下载并解包 Mathlib 官方维护的专用编译归档。在标准的 Lake 依赖目录布局下，解包后的构建产物位于当前工作树的 `.lake/packages/mathlib/.lake/build/`。压缩归档与解包产物各自占用独立磁盘空间。 |
 
-在多工作树协作场景中，配置 Git 本地镜像能够显著降低重复拉取依赖源码的网络开销。虽然每棵工作树都必须保持独立的依赖源码检出与 `.lake` 目录以隔离开发状态，但它们完全可以安全地共享同一个底层的全局工件缓存。
+每棵工作树独占 `.lake/packages`、`.lake/build` 和准备状态。将共享镜像和缓存放在同一信任域内的持久宿主目录。移动旧检出前，参阅[安全回收工作树](worktrees.md#worktree-reclamation)。
 
-当需要回收磁盘空间时，应遵循由浅入深的原则：
-- **仅回收派生构建数据**：可执行 `qatlib-env workspace clean-caches --checkout <路径> --derived-only --dry-run` 提前预览将要清理的 `.lake/build` 与 `.lake/packages` 内容，核对安全无误后，再将参数替换为 `--apply` 正式执行。
-- **回收整棵关联工作树**：如果需要清理已经废弃的旧关联工作树，先运行 `trash-checkouts` 进行安全预览；在确认该工作树内不存在未提交的独有材料、没有其他分支正在占用且无任何后台进程正在写入后，再执行安全回收。回收完成后，工具默认会自动注销并清理失效的 Git 工作树登记，同时完整保留原有的分支引用。在工具输出的报告中，文件移动操作与磁盘实际腾退释放的空间大小将分别独立核算。
+<a id="offline-prepare"></a>
+
+### Lake 5 离线准备
+
+将 `QATLIB_PKG_MIRROR` 设为持久宿主目录。在获授权的联网准备窗口，用带同一份依赖锁的新检出运行 `qatlib prepare --profile local --json`，填充镜像下的 `.lake/packages/<name>` 仓库。在本地档位设置 `cache_mode = "local"` 可跳过此窗口中的远端工件恢复。确认镜像持有精确提交及其完整对象历史。
+
+`qatlib prepare --profile local --offline --json` 只使用已安装的工具链、本地 Git 对象源和本地工件。启动 Lake 前会核验每个缺失 Git 依赖的规范仓库身份和精确提交，确认锁定快照的对象可读且提交祖先链完整。Git 在后续完整传输中校验所需的历史对象。锁中的上游 URL 用于标识仓库，传输使用已验证的本地 `file://` URL，支持跨卷。浅仓库、promisor 仓库、重定向及借用对象库的源会被拒绝。显式 `LAKE_PKG_URL_MAP` 只能为锁中的 Git 依赖指定通过验证的本地源。源缺失、缺少锁定提交或所需对象损坏时返回退出码 `69`。
+
+Lake 在工作树锁内物化每树私有的依赖。`qatlib` 逐一核对物化后的 HEAD，并逐字节核对清单。已有精确检出和本地 path 依赖可继续使用。已有内容的不完整检出或错锁检出留待检查后再试。仅加载可信的 Lake 项目配置。若配置可启动任意外部进程，请用宿主层的网络隔离约束这些进程。
+
+将 `LAKE_CACHE_DIR` 设为绝对缓存路径，并在根 `lakefile.toml` 中设置 `enableArtifactCache = true` 和 `restoreAllArtifacts = false`。检查依赖各自的设置及 `LAKE_RESTORE_ARTIFACTS` 有无覆盖。离线模式仍可使用本地 checkpoint 和已有工件。读取 [Orca 回执](worktrees.md)后，对实际目标执行 `--no-build` 验证。
 
 <a id="github-acceleration"></a>
 
 ## GitHub 受限网络加速
 
-原地址不可用时，按[可选的公开 Lean Git 镜像](install.md#可选的公开-lean-git-镜像)启用限定仓库范围的镜像。
+优先配置受控网络代理；仅需匿名加速公开 Lean 依赖时，按[受控网络代理与可选公开 Lean Git 镜像](install.md#network-proxy)启用限定范围的镜像前缀。
 
 <a id="windows"></a>
 
@@ -135,7 +266,7 @@ Lean LSP 实现在独立的 `qatlib_lsp` Python 包中；保留原 `qatlib-env s
 | --- | --- |
 | Lake 直接读取共享工件 | Lake 会直接从缓存卷读取目标工件文件，整个过程根本不涉及跨卷硬链接的创建，因此跨卷分盘对此无任何负面影响。 |
 | Lake 落地工件或回写缓存 | 在恢复缺失的 `.ilean` 文件或执行全量恢复时，Lake 会优先尝试创建硬链接；若因跨卷导致硬链接失败，系统会自动平滑降级为将文件完整复制至工作树中。当把新编译完成的输出登记至共享缓存时，即使无法建立硬链接，也可以直接将工件字节流写入缓存；需要注意的是，如果开启了全量恢复模式，该降级复制操作将实质性消耗工作树所在卷的磁盘配额。 |
-| `prepare` 安装 R2 云端工件 | 虽然工件哈希映射下载的临时状态可以存放在工作树中，但二进制工件的下载与安装暂存目录始终位于 `LAKE_CACHE_DIR` 内部。校验通过后的暂存文件必须能以原子、无覆盖的硬链接方式正式发布至 `artifacts/` 目录中。**该发布步骤并未设计跨卷复制的降级回退机制**，一旦发生跨卷硬链接错误将直接导致整个准备流程中断。因此，切勿将 `artifacts/` 目录软链接或重定向到其他磁盘卷，必须保证其位于同一个支持硬链接的本地可写 NTFS 卷中。 |
+| `prepare` 安装 R2 云端工件 | 虽然工件哈希映射下载的临时状态可以存放在工作树中，但二进制工件的下载与安装暂存目录始终位于 `LAKE_CACHE_DIR` 内部。校验通过后的暂存文件在 POSIX 上以无覆盖 `os.link` 原子发布至 `artifacts/`，在 **Windows 上以同卷原子 `rename` 发布**（与 Lake 恢复 `.ilean` 时的跨卷硬链→复制回退不同）。**该发布步骤同样没有跨卷复制回退**，因此切勿将 `artifacts/` 软链接或重定向到其他磁盘卷，必须保证整个 `LAKE_CACHE_DIR` 位于同一个本地可写 NTFS 卷中。 |
 
 针对 Windows 平台下深层目录嵌套导致的超长路径问题，首要建议是尽量将工作区与缓存目录置于较短的磁盘根路径下。需要明确区分两套长路径机制的边界：Git for Windows 提供的 `core.longpaths=true` 配置仅能解除 Git 自身操作的路径长度限制；而若要让操作系统的 Win32 API 彻底放开传统 260 字符的 `MAX_PATH` 上限，除了必须在系统注册表中启用 `LongPathsEnabled` 之外，可执行程序自身还必须在其清单（manifest）中显式声明 `longPathAware`。因此对于 Lake、Python、外部归档解压工具以及系统回收站，均需分别确认其长路径兼容性。另外请注意，启用长路径支持并不能打破“NTFS 无法跨卷建立硬链接”的物理限制。
 
@@ -147,48 +278,77 @@ Lean LSP 实现在独立的 `qatlib_lsp` Python 包中；保留原 `qatlib-env s
 
 - **Lake 与 Mathlib 的 `CRLF → LF` 行尾归一化**：排查缓存未命中时，可先用 `git ls-files --eol` 对照暂存区索引、工作树行尾与 `.gitattributes` 规则。即使 `core.autocrlf=true` 将索引中的 LF 检出为工作树中的 CRLF，Lean 4.35 的 Lake 也会在 `Module.recFetchInput → Hash.ofText` 路径上调用 `crlfToLf`，以归一化后的源码文本哈希参与 `depHash` 计算；Mathlib 的 `Cache/Hashing.lean` 在计算下载缓存键前同样先执行 `crlfToLf`。因此，只要 Git 版本与对象、目标平台、依赖锁及编译参数一致，LF 与 CRLF 检出即可共享同一套 R2 清单与 Lake 模块缓存键——缓存查找应直接沿用 Git 对象哈希与 Lake 原生键，无需针对检出文件的原始字节额外加锁。此外，根仓库的 `.gitattributes` 仅约束根仓库自身文件，各 Lake Git 依赖均按其自有属性独立检出；在 Windows 上通过 Lake 物化锁定的 Git 依赖时，工具会为该子进程注入 `core.autocrlf=input`，使新检出的依赖保留上游存储行尾（显式声明的上游属性依然生效），同时既有 CRLF 检出仍按归一化内容判定是否存在本地改动。
 - **原生缓存复用与跨盘复制回退**。在 Windows 原生 Lean `4.35.0` 的单模块实测中，同一模块的 LF 与 CRLF 源码生成相同的 `depHash`，CRLF 工作树命中缓存并报告 `Reused`。从 `C:` 盘共享缓存向 `D:` 盘工作树恢复 `.ilean` 文件时，Lake 记录了硬链接失败码 `4037`，随后复制文件并正常退出。磁盘与内存实测数据见[资源占用与跨盘布局](install.md#resource-footprint)。
-- **并发 `prepare` 文件锁与禁止整目录拷贝 `.lake`**：多棵工作树同时针对同一共享缓存执行 `prepare` 时，Windows 通过缓存目录内的 `.fetch.lock` 串行化准备阶段，而各工作树内的常规增量编译仍可正常并发执行。切勿将旧工作树的 `.lake` 目录直接整目录复制到新检出的工作树中：复制工具往往保留早于新检出源码的旧文件时间戳（例如同锁 Mathlib 中的 `Chebyshev.olean` 与 `.trace` 虽均已就绪，其修改时间却仍早于目标树的 `.lean` 源文件），这会导致 `qatlib-env plan` 的时间戳预筛将其误判为冷模块，尽管原生 Lake 实际按 `depHash` 校验输入与工件。正确做法是在每棵工作树中各自运行 `prepare` 恢复构件，再按该树自身的准入评估安排编译。
+- **并发 `prepare` 文件锁与缓存复用**。在 Windows 上，多棵工作树使用同一共享缓存时，通过缓存目录内的 `.fetch.lock` 串行执行准备阶段。各工作树内的增量编译仍可并发执行。在每棵工作树中运行 `prepare`，为该工作树恢复构件。估算会接受干净且与锁定版本一致的依赖检出中的旧时间戳构件，并检查根项目构件的时间戳是否早于源码或配置。Lake 在使用构件时按 `depHash` 校验输入和构件。
 
 [Lake 4.35 模块输入](https://github.com/leanprover/lean4/blob/v4.35.0/src/lake/Lake/Build/Module.lean) · [Lake 4.35 文本哈希](https://github.com/leanprover/lean4/blob/v4.35.0/src/lake/Lake/Build/Trace.lean) · [Mathlib 4.35 缓存哈希](https://github.com/leanprover-community/mathlib4/blob/56a005855ea17e0b0958f73ec801ae140b0a1679/Cache/Hashing.lean)
 
-在 Windows 环境下，受管构建以及伴随编译任务的缓存准备流程均依托原生 Lake 运行，并借助 Windows Job Object 统一对整组进程施加 CPU 与内存的刚性约束。由于 `qatlib-env` 的默认重型模块匹配规则列表非空，且 Windows 缺乏专用的 POSIX 编译器包装层（Wrapper），既无法为匹配到的高负载模块单独分配隔离执行槽位，也无法在单次编译器调用中精确注入 `-M` 内存上限参数，因此受管 Lake 在检测到非空的重模块规则时会主动抛错拦截。针对 Windows 环境，请务必在生效的配置文件中显式配置 `heavy_patterns = []`，并通过 `qatlib-env config explain --json` 验证该配置已正确生效。关于 Job Object 的进程树初始化与生命周期清理机制，请详见 [Runner 进程隔离](runner.md#windows-job-object)。
+在 Windows 环境下，受管构建以及伴随编译任务的缓存准备流程均依托原生 Lake 运行，并借助 Windows Job Object 统一对整组进程施加 CPU 与内存的刚性约束。若共享项目配置声明了 POSIX 专用重型模块规则，在 Windows 宿主上请在个人配置中显式设置 `heavy_patterns = []`，并通过 `qatlib doctor --json` 验证生效。关于 Job Object 的进程树初始化与生命周期清理机制，请详见 [Runner 进程隔离](runner.md#windows-job-object)。
 
 <a id="note-concurrency"></a>
 
 ## 多工作树与并行预算
 
-在并发执行构建时，`qatlib-env` 会综合换算并以 `jobs × lean_threads` 得到的总核心数与声明的整机内存预算，向本机的全局资源池申请调度租约。举例来说，若同时有两个构建任务各自申请配置为 4 进程与 4 线程，则系统账本中记录的总申请量将达到 32 个 CPU 配额。同一台物理机上的所有并发工作树共同受控于同一个全局账本，而在调度落到操作系统底层时，实际的 CPU 配额、内存硬上限及超时强杀机制则交由各平台的原生后端分别执行。
+在并发执行构建时，`qatlib` 会综合换算并以 `jobs × lean_threads` 得到的总核心数与声明的内存预算，向**当前解析到的构建池账本**申请调度租约。举例来说，若同时有两个构建任务各自申请配置为 4 进程与 4 线程，则账本中记录的总申请量将达到 32 个 CPU 配额。需要注意的是，账本按真实路径隔离（而非自动跨越所有 UID 或不同的 `XDG_CACHE_HOME`）：只有解析到同一 `ledger.lock` 的受管任务才共享该软件账本；而在操作系统底层，实际的 CPU 配额、内存硬上限及超时强杀则交由各平台原生后端分别执行。同机混部开发与 Runner 时的账本拆分陷阱与内核预算设计详见[跨工作树资源治理与同机复用](resource-governance.md)。
 
-在调整任务的资源配额前，强烈建议先通过 `qatlib-env plan` 评估冷编译的波及范围与受影响的反向依赖规模。在操作系统差异层面：Linux 平台依托专门的编译器包装层，能够精细化支持重型模块的专用槽位分配与内存钳制；而 macOS 在操作系统层面缺乏与 Linux cgroup 或 Windows Job Object 等价的进程组聚合内存硬上限机制。因此，对于具有严格内存硬隔离要求的构建任务，建议优先部署在能够切实执行资源刚性限制的操作系统环境中。
+调整任务的资源配额前，可先通过 `qatlib doctor --json` 核对宿主隔离能力层级、当前共享池占用与估算范围。在操作系统差异层面：Linux 依托 cgroup v2 与编译器包装层支持重型模块专用槽位与硬限额；Windows 依托 Job Object 执行聚合限额；macOS 在操作系统层面缺乏等价的进程组聚合内存硬上限，有严格硬隔离要求的重构建应转交受管 Linux 算力节点执行。
 
 [Runner 与进程排障](runner.md)
 
 <a id="configuration"></a>
 
-## 配置优先级
+## 配置优先级与 `qatlib.toml` 多层继承
 
-在没有任何显式配置的前提下，`qatlib-env` 会自动计算基础资源池：
-- **内存池（Memory Pool）**：取“扣除宿主系统预留后的可用内存”与“最严格的可见 cgroup 限制配额”两者的较小值，并按 MiB 单位向下取整。其中，宿主预留量独立作用于系统级物理指标，取 2 GiB 与物理总内存 10% 两者之中的较大值。
-- **CPU 池（CPU Pool）**：综合读取物理逻辑核心数、CPU 亲和性（Affinity）、系统 cpuset 分配以及 cgroup 限制配额，计算出四者共同约束下的可用核数交集。
+在没有任何显式配置的前提下，`qatlib` 会自动计算基础资源池：
+- **内存池（Memory Pool）**：取“扣除宿主系统预留后的可用内存”与“最严格的可见 cgroup 限制配额”两者的较小值，按 MiB 向下取整（宿主预留量取 2 GiB 与物理总内存 10% 两者中的较大值）。
+- **CPU 池（CPU Pool）**：综合物理逻辑核心数、CPU 亲和性、`cpuset` 与 cgroup CPU 配额，取四者交集。
 
-在默认调度策略下，单次构建操作通常会被分配大约一半的系统可用 CPU 与内存资源：
-- **CPU 预算分配**：单次构建最多分配 8 个核心；在资源充裕时，会始终为宿主前台预留至少 2 个核心。
-- **内存预算分配**：单次构建上限为 16 GiB；若全局可用内存池不足 4 GiB，则直接按实际检测到的可用容量从严计算。
-- **线程与进程控制**：每个 Lean 编译器进程默认最多分配 2 个并发线程（在单核受限环境下自动回退为 1 个线程）；同时，并行任务进程数还会受到“单编译器进程预估占用约 4 GiB 内存”的容量模型制约。若系统可用资源低于准入阈值，工具将直接阻断并拒绝调度，此时需先释放宿主资源或将任务迁移至容量充足的节点执行。开发者随时可通过 `qatlib-env config explain --json` 输出机器可读的配置分析报告，其中完整呈现了未覆盖的默认值、当前生效值、各字段来源以及潜在的配置冲突告警。
+默认调度策略下，单次构建上限为 8 核（资源充裕时保留至少 2 核给前台）、16 GiB 内存、单 Lean 进程最多 2 线程（单核环境回退为 1）。随时可运行 `qatlib doctor --json` 查看未覆盖默认值、当前生效值、`inheritance` 继承链路与各字段来源。
 
-下列配置层级严格按照优先级**从低到高**排列；若出现同名配置项，高优先级层将无条件覆盖低优先级层。在任何环节，均可使用 `qatlib-env config explain` 实时核对最终生效的配置及其来源路径：
+### 显式 N 层 TOML 配置继承（`qatlib.toml`）
+
+面向多层级 Lean 4 依赖拓扑，项目可在根目录提交 `qatlib.toml`，通过 `extends` 显式声明内置只读预设与锁定依赖导出的配置边（按有向无环图展开，**绝不自动向上爬目录寻找隐式文件**）：
+
+```toml
+schema = 1
+extends = ["builtin:qatlib", "repo:UpstreamPkg#qatlib-export.toml"]
+
+# 使用 lakefile.lean 的仓库可在此显式声明元数据（doctor 不执行 lakefile.lean）
+[project]
+package = "MyProject"
+source_roots = ["MyLib"]
+targets = ["MyLib"]
+
+[packages.PublicLib]
+repository = "https://github.com/example/public-lib"
+cache_scope = "example/public-lib"
+provider = "lake"
+
+[profiles.edit]
+jobs = 1
+lean_threads = 2
+cache_mode = "restore"
+
+[profiles.ci]
+lake_options = ["-KCI"]
+build_targets = ["MyLib", "MyLibTests"]
+```
+
+- `builtin:qatlib` 是随工具版本化的**只读、无写凭据**公开预设，其他任意仓库均可通过 `[packages.*]` 覆盖或省略它。
+- `repo:<pkg>#<path>` 仅从 `lake-manifest.json` 锁定的精确 Git 修订（经本地对象库 `git show <rev>:<path>`）读取普通配置文件；上游层只能导出缓存元数据、镜像提示与可复用构建档位模板，**绝不能向下注入凭据、执行钩子或宿主算力上限**；循环引用、错锁或未消歧的冲突都会显式报错。
+
+下列配置层级严格按优先级**从低到高**合并，可在 `qatlib doctor --json` 的 `config` 块中核对每一项的来源路径：
 
 | 优先级（由低至高） | 配置来源层级 | 核心职责与解析机制 |
 | :---: | --- | --- |
-| 1（最低） | 默认值与项目推导 | 基于宿主硬件与 cgroup 环境动态探测的保守默认值；同时从项目根目录的 `lakefile.toml` 动态解析主库根、测试根及 `srcDir`，并结合工程目录拓扑自动推导仓库标识与对应工作流。遵循项目的架构约束与维护边界，具体工程设计原则可参阅 `DESIGN.md`。 |
-| 2 | Runner 兼容配置 | 由环境变量 `QATLIB_RUNNER_CONFIG` 所显式指向的外部 Runner 实例配置文件。 |
-| 3 | 个人本机设置 | 先读取 `~/.qatlib/env.toml`。设置 `QATLIB_HOME` 后，再读取其下的 `env.toml`，其中的同名字段覆盖前者。 |
-| 4 | 项目共享策略 | 依次读取根目录 `pyproject.toml` 中的 `[tool.qatlib-env]` 和根目录的 `qatlib-env.toml`，后者的同名字段优先。两个根目录文件均不存在时，才读取 `python/pyproject.toml`。 |
-| 5 | 工作树本地覆盖 | 单个工作树根目录下的 `.qatlib-env.local.toml`。当次级工作树（Secondary Worktree）未独立放置该文件时，可只读继承主检出目录中的同名配置。 |
-| 6 | 环境变量覆盖 | 针对单机或 CI 临时注入的环境变量，例如 `QATLIB_POOL_BUDGET_MIB`、`QATLIB_POOL_CPU`、`QATLIB_JOBS` 等。在线程控制维度，变量优先级为 `QATLIB_LEAN_THREADS` 高于原生的 `LEAN_NUM_THREADS`。 |
-| 7（最高） | 单次命令行参数 | 在命令执行时通过 CLI 标志即时传入的临时参数，如 `qatlib-env run --jobs 1 --lean-threads 2 -- lake build <模块>`。 |
+| 1（最低） | 默认值与项目推导 | 基于宿主硬件与 cgroup 环境探测的保守默认值；从 `lakefile.toml`（或 `qatlib.toml` 的 `[project]` 块）解析主库根、测试根与 `srcDir`，遵循[架构决策记录](adr/README.md)。 |
+| 2 | Runner 兼容配置 | 由环境变量 `QATLIB_RUNNER_CONFIG` 显式指向的外部 Runner 实例配置。 |
+| 3 | 个人本机设置 | 先读取 `~/.qatlib/env.toml`；设置 `QATLIB_HOME` 后，再读取 `$QATLIB_HOME/env.toml` 覆盖同名键。 |
+| 4 | 项目共享策略与显式继承 | 展开根仓 `qatlib.toml`（兼容回退 `qatlib-env.toml` 与 `pyproject.toml` `[tool.qatlib-env]`）及其 `extends` 声明的只读父层。 |
+| 5 | 工作树本地覆盖 | 单个工作树根目录下的 `.qatlib-env.local.toml`（次级工作树未自建时只读继承主检出同名文件）。 |
+| 6 | 环境变量覆盖 | 如 `QATLIB_POOL_BUDGET_MIB`、`QATLIB_POOL_CPU`、`QATLIB_JOBS`、`QATLIB_PROFILE` 等；线程优先级为 `QATLIB_LEAN_THREADS` 高于 `LEAN_NUM_THREADS`。 |
+| 7（最高） | 单次命令行参数 | 运行时即时传入的 CLI 参数（如 `--profile ci`、`--wait-admission 600`、`--allow-local-heavy`）。 |
 
-在工程管理中，若项目团队希望统一限制本地冷编译的模块上限与反向依赖波及范围（同时避免将构建策略与特定宿主机的硬件规格强耦合），推荐在代码仓库中仅提交如下通用的预算策略约束（若统一维护在 `pyproject.toml` 中，将表头替换为 `[tool.qatlib-env.budget]` 即可）：
+若项目希望统一限制本地冷编译与反向波及上限，可在 `qatlib.toml` 提交如下硬件无关约束：
 
 ```toml
 [budget]
@@ -197,24 +357,22 @@ max_reverse_modules = 15
 require_explicit_local_heavy = true
 ```
 
-- **阈值语义与临时覆盖**：将模块上限阈值直接设为 `0` 时，表示严禁在本地触发对应类别的冷编译或反向波及编译。在日常排错或临时调试场景中，可通过环境变量 `QATLIB_MAX_COLD_MODULES` 与 `QATLIB_MAX_REVERSE_MODULES` 实现即时覆盖。若配置文件中存在拼写错误的未知键名或字段类型不匹配，工具会在启动阶段直接抛错终止，并明确指出错误所在的文件位置与字段路径。
-- **高开销豁免与等待超时**：CLI 参数 `--allow-local-heavy` 仅对当前单次调用有效，且该豁免依然无条件服从于全局共享池的物理容量、系统级 cgroup 控制器以及租约超时硬限制；环境变量 `QATLIB_POOL_WAIT_TIMEOUT` 仅用于调整在租约排队阶段等待旧任务释放资源的超时时间，如果单次构建请求所需的资源体量本身已经超过了共享池的物理承载硬上限，系统依然会立即报错拒绝，而不会无效排队。
+- 将上限设为 `0` 表示禁止本地触发对应类别冷编；调试时可用 `QATLIB_MAX_COLD_MODULES` 与 `QATLIB_MAX_REVERSE_MODULES` 临时覆盖。未知键或类型错误会在启动阶段立即报错。
+- `--allow-local-heavy` 仅对当前调用生效，且依然无条件服从共享池物理容量、cgroup / Job Object 硬限额与租约超时。
 
 <a id="local-paths"></a>
 
 ## 本机数据目录
 
-`qatlib-env config explain --json` 的 `paths` 块仅用于展示各数据存储区域的实际生效绝对路径，该命令属于只读检查，不会主动创建任何文件目录。下表中所指的工具根目录统一代表 `${QATLIB_HOME:-~/.qatlib}`：
+`qatlib doctor --json` 的 `config.paths` 展示本机生效的绝对路径，属纯只读检查。下表以 `${QATLIB_HOME:-~/.qatlib}` 表示工具根目录：
 
 | 数据分类 | 默认落盘位置 | 路径覆盖与多环境兼容规则 |
 | --- | --- | --- |
 | 个人配置文件 | `~/.qatlib/env.toml` | `$QATLIB_HOME/env.toml` 可逐字段覆盖默认文件。 |
-| R2 凭据文件 | `${QATLIB_HOME:-~/.qatlib}/secrets` | 环境变量 `QATLIB_R2_KEY_FILE` 具备最高优先级。若重新指定了工具根目录但新路径下尚无凭据文件，工具会自动尝试读取旧位置以保持兼容。 |
-| 构建池状态与租约账本 | `${QATLIB_HOME:-~/.qatlib}/state/pool/ledger.json` 与 `ledger.lock` | 当系统中显式配置了 `XDG_STATE_HOME` 或 `XDG_CACHE_HOME` 时，系统依然会沿用对应目录下的 `qatlib-env/pool` 路径；若历史默认目录 `~/.cache/qatlib-env/pool` 中已存在账本或锁文件，将继续保持就地读写。 |
-| 检索索引库 | `${QATLIB_HOME:-~/.qatlib}/retrieve/<corpus-key>.sqlite3` | CLI 参数 `--db` 具备最高优先级。在执行查询检索时，系统仍可兼容读取既有的 XDG 缓存文件，详见[本地索引](lean-docs.md#lexical-index)。 |
-| 云端作业回执 | `${QATLIB_HOME:-~/.qatlib}/state/cloud/<corpus-key>.json` | CLI 参数 `--state` 具备最高优先级。若检出根目录下已存在 `.qatlib-env/cloud-state.json`，系统将优先复用并读写该回执文件。 |
-| Lake 工件与本地检查点 | Lake 工件存储目录及其 `checkpoints/` 子目录 | 环境变量 `LAKE_CACHE_DIR` 具有最高优先级；若未特别声明，则沿用 elan 对应工具链的内置目录或独立 Lake 实例的 XDG 缓存路径，并完整保留历史数据。 |
+| R2 凭据文件 | `${QATLIB_HOME:-~/.qatlib}/secrets` | 环境变量 `QATLIB_R2_KEY_FILE` 优先级最高；未迁移时兼容读取旧位置。 |
+| 构建池状态与租约账本 | `${QATLIB_HOME:-~/.qatlib}/state/pool/ledger.json` 与 `ledger.lock` | 显式设置 `XDG_STATE_HOME` / `XDG_CACHE_HOME` 或存在旧 `~/.cache/qatlib-env/pool` 时会切换到对应目录；即使同 UID，若不同调用方设置了不同的 `XDG_CACHE_HOME`，也会各自解析到独立账本，详见[跨工作树资源治理与同机复用](resource-governance.md)。 |
+| 跨工作树重复度采样回执 | `${QATLIB_HOME:-~/.qatlib}/state/package-measurement.json` | 由 `python -m qatlib.env.inventory scan --exact --measure` 原子写出（上限 64 KiB、TTL 24 小时），供 `qatlib doctor --json` 在 `resource_summary.package_measurement` 中亚秒级只读消费。 |
+| 工作树准备回执 | `<worktree>/.lake/qatlib/prepare-receipt.json` | 不含任何凭据，按工具链、manifest 与配置指纹原子更新，供后续 `build` / `check` / `doctor` 复验。 |
+| Lake 工件与本地检查点 | `LAKE_CACHE_DIR` 及其 `checkpoints/` 子目录 | 遵循 `LAKE_CACHE_DIR` 三态语义（非空指定 / 未设默认 / 空串禁用共享缓存）。 |
 
-在同一台宿主机上并发触发的所有受管构建必须共用同一套全局账本与锁文件。归档或迁移账本目录前，请先排空该资源池中的在途构建任务，并统一各调用方的工具版本与运行环境；只要历史默认路径下的旧账本或锁文件仍在原处，工具会继续原地复用该资源池。
-
-若需盘点指定目录下的多棵工作树及其状态，可运行只读扫描命令 `qatlib-env workspace scan /path/to/current /path/to/archive --inspect-ignored`（连同被 Git 忽略的本地文件一并检查；传入 `--exact` 可将检查范围严格限定为给定的检出根目录）。各工作树自身的开发与分支状态仍由对应工程仓库独立维护。
+同一信任域与同一调度域内并发触发的受管构建，应通过一致的环境路径共用同一套账本与锁文件（不同 UID 或不同 cgroup 域则先在内核层拆清硬件预算）；归档或迁移账本目录前请先排空在途任务。

@@ -1,4 +1,7 @@
 """Complete preview warnings, explicit approval and runtime boundaries."""
+import hashlib
+import json
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -7,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from qatlib_env import inventory
+from qatlib.env import resource_summary
 from tests._git_fixture import snapshot
 
 
@@ -26,6 +30,106 @@ def group(**changes):
     return row
 
 
+def test_exact_measurement_compares_content_and_inodes_and_atomically_publishes(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    monkeypatch.setenv("QATLIB_HOME", str(home))
+    monkeypatch.setattr(inventory, "processes", lambda: ([], []))
+    monkeypatch.setattr(inventory.system_trash, "probe", lambda path: {})
+    monkeypatch.setattr(inventory.system_trash, "measure", lambda path: {})
+    roots = [tmp_path / name for name in ("first", "independent", "linked", "changed", "missing")]
+    for root in roots:
+        inventory.git(tmp_path, "init", "-q", str(root)).check_returncode()
+        (root / ".gitignore").write_text(".lake/\n", encoding="utf-8")
+        (root / "lean-toolchain").write_text("leanprover/lean4:v4.35.0\n", encoding="utf-8")
+        snapshot(root)
+    art = Path(".lake/packages/dep/.lake/build/lib/lean/Module.olean")
+    for root in roots[:-1]:
+        (root / art).parent.mkdir(parents=True)
+    (roots[0] / art).write_bytes(b"identical")
+    (roots[1] / art).write_bytes(b"identical")
+    os.link(roots[0] / art, roots[2] / art)
+    (roots[3] / art).write_bytes(b"different")
+
+    assert inventory.cli_main(["scan", "--exact", *map(str, roots)]) == 0
+    capsys.readouterr()
+    receipt = resource_summary.package_sample_path(os.environ)
+    assert not receipt.exists()
+    assert inventory.cli_main(["scan", "--exact", "--measure", *map(str, roots)]) == 0
+    rows = json.loads(capsys.readouterr().out)["checkouts"]
+    saved = resource_summary.read_package_sample(os.environ)
+    assert saved["duplicate_package_ratio"] == 0.5, {
+        row["path"]: row["package_measurement"] for row in rows}
+    assert saved["covered_worktrees"] == 4 and saved["eligible_worktrees"] == 5
+    assert saved["packages_logical_bytes"] == 36
+
+    original_replace = Path.replace
+    replacements = []
+
+    def replace(source, destination):
+        if destination == receipt:
+            assert resource_summary.read_package_sample(os.environ) == saved
+            assert source.parent == receipt.parent
+            replacements.append(destination)
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", replace)
+    result = inventory.scan(roots[:2], exact=True, measure_packages=True)
+    measured = result["package_measurement"]
+    assert replacements == [receipt]
+    assert measured["unique_inode_bytes"] == measured["logical_bytes"] == 18
+    assert measured["nlink"] == {"1": 1, "2": 1}
+    assert resource_summary.read_package_sample(os.environ)["covered_worktrees"] == 2
+    assert list(receipt.parent.iterdir()) == [receipt]
+
+    aggregate = inventory._measure_packages(result["checkouts"] + [fact(roots[2])], inventory.time.time())
+    assert aggregate["logical_bytes"] == 27
+    assert aggregate["unique_inodes"] == 2 and aggregate["unique_inode_bytes"] == 18
+    assert aggregate["nlink"] == {"1": 1, "2": 2}
+    assert aggregate["duplicate_package_ratio"] == 2 / 3
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_windows_artifact_uses_handle_change_time_during_hash(tmp_path, monkeypatch, changed):
+    relative = Path("dep/.lake/build/lib/lean/Module.olean")
+    path = tmp_path / relative.name
+    payload = b"artifact\r\n\x1a"
+    path.write_bytes(payload)
+    info = path.lstat()
+    observed = SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                               st_nlink=info.st_nlink, st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                               st_birthtime_ns=100, st_ctime_ns=100)
+    opened = SimpleNamespace(**{**vars(observed), "st_ctime_ns": 200})
+    after = SimpleNamespace(**{**vars(opened), "st_ctime_ns": 300 if changed else 200})
+    fstat = Mock(side_effect=[opened, after])
+    monkeypatch.setattr(inventory, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(inventory, "os", SimpleNamespace(**{**vars(os), "fstat": fstat}))
+
+    if changed:
+        with pytest.raises(ValueError, match="artifact changed during measurement"):
+            inventory._artifact_key(relative, "lean", path, observed, {})
+    else:
+        assert inventory._artifact_key(relative, "lean", path, observed, {}) == (
+            "lean", relative, hashlib.sha256(payload).digest())
+    assert fstat.call_count == 2
+
+
+def test_scan_detects_sparse_checkout_per_linked_worktree(tmp_path, monkeypatch):
+    main, linked = tmp_path / "main", tmp_path / "linked"
+    main.mkdir()
+    inventory.git(main, "init", "-q").check_returncode()
+    (main / "wanted").mkdir()
+    (main / "wanted" / "item").touch()
+    (main / "omitted").mkdir()
+    (main / "omitted" / "item").touch()
+    snapshot(main)
+    inventory.git(main, "worktree", "add", "--detach", str(linked)).check_returncode()
+    inventory.git(linked, "sparse-checkout", "set", "--cone", "wanted").check_returncode()
+    monkeypatch.setattr(inventory, "processes", lambda: ([], []))
+    result = inventory.scan([main, linked], exact=True)
+    assert {row["path"]: row["sparse_checkout"] for row in result["checkouts"]} == {str(main): False, str(linked): True}
+    assert not (linked / "omitted").exists()
+
+
 def mock_cleanup(monkeypatch, *, facts=None, groups=None, active=None, warnings=()):
     monkeypatch.setattr(Path, "is_symlink", lambda self: False)
     monkeypatch.setattr(Path, "exists", lambda self: True)
@@ -43,21 +147,23 @@ def mock_cleanup(monkeypatch, *, facts=None, groups=None, active=None, warnings=
     return moved
 
 
-def test_discover_roots_markers_and_links(monkeypatch):
-    trees = {"/root": [("/root", ["one", "link", ".git", ".lake"], ["lakefile.toml"]),
-                      ("/root/one", ["nested"], [".git"]),
-                      ("/root/one/nested", ["questions"], [".git"])],
-             "/elsewhere": [("/elsewhere", [], ["theorem.lean"])]}
-    def walk(root, **kw):
-        for path, dirs, files in trees[str(root)]:
-            yield path, list(dirs), files
-    monkeypatch.setattr(inventory.os, "walk", walk)
-    monkeypatch.setattr(Path, "stat", lambda self: SimpleNamespace(st_dev=1))
-    monkeypatch.setattr(Path, "is_symlink", lambda self: str(self) == "/root/link")
-    repos, markers, errors, skipped = inventory.discover(["/root", "/elsewhere"])
-    assert repos == ["/root", "/root/one", "/root/one/nested"]
-    assert {"path": "/elsewhere", "markers": ["lean-source"]} in markers
-    assert skipped == [{"path": "/root/link", "reason": "symlink"}]
+def test_discover_roots_markers_and_links(tmp_path, monkeypatch):
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    nested = root / "one/nested"
+    for path in (root, root / "one", nested):
+        (path / ".git").mkdir(parents=True)
+    (root / ".lake").mkdir()
+    (root / "link").mkdir()
+    (root / "lakefile.toml").touch()
+    (nested / "questions").mkdir()
+    elsewhere.mkdir()
+    (elsewhere / "theorem.lean").touch()
+    is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == root / "link" or is_symlink(self))
+    repos, markers, errors, skipped = inventory.discover([root, elsewhere])
+    assert repos == list(map(str, (root, root / "one", nested)))
+    assert {"path": str(elsewhere), "markers": ["lean-source"]} in markers
+    assert skipped == [{"path": str(root / "link"), "reason": "symlink"}]
     assert not errors
 
 
@@ -74,7 +180,7 @@ def test_exact_scan_groups_common_dir_without_writes(monkeypatch):
         monkeypatch.setattr(Path, name, forbidden)
     monkeypatch.setattr(inventory.system_trash, "trash", forbidden)
     result = inventory.scan(["/r/a", "/r/a", "/r/b"], exact=True, now=100000)
-    assert [r["path"] for r in result["checkouts"]] == ["/r/a", "/r/b"]
+    assert [r["path"] for r in result["checkouts"]] == [str(Path(p).absolute()) for p in ("/r/a", "/r/b")]
     assert common.call_count == 1
 
 
@@ -176,8 +282,8 @@ def test_derived_cleanup_selects_only_build_and_packages(monkeypatch):
     moved = mock_cleanup(monkeypatch)
     result = inventory.clean(["/r/a"], mode="derived", apply=True)
     assert result["applied"]
-    assert [str(call.args[0]) for call in moved.call_args_list] == [
-        "/r/a/.lake/build", "/r/a/.lake/packages"]
+    assert [call.args[0] for call in moved.call_args_list] == [
+        Path("/r/a/.lake/build").absolute(), Path("/r/a/.lake/packages").absolute()]
 
 
 def test_git_observation_disables_locks_fetch_and_prompts(monkeypatch):
@@ -249,16 +355,18 @@ def test_active_build_blocks_entire_batch(monkeypatch):
 
 
 def test_parent_build_cwd_alone_does_not_claim_nested_checkout():
-    process = {"pid": 7, "cwd": "/r/a", "command": ["lean", "Main.lean"]}
-    assert not inventory._active_for(Path("/r/a/nested"), [process])
-    process["command"].append("/r/a/nested/Probe.lean")
-    assert inventory._active_for(Path("/r/a/nested"), [process])
+    root = Path("/r/a").absolute()
+    process = {"pid": 7, "cwd": str(root), "command": ["lean", "Main.lean"]}
+    assert not inventory._active_for(root / "nested", [process])
+    process["command"].append(str(root / "nested/Probe.lean"))
+    assert inventory._active_for(root / "nested", [process])
 
 
 @pytest.mark.parametrize("argument", ["repo/File.lean", "-Irepo/include"])
 def test_relative_build_arguments_are_resolved_against_process_cwd(argument):
-    process = {"pid": 7, "cwd": "/example", "command": ["lean", argument]}
-    assert inventory._active_for(Path("/example/repo"), [process])
+    root = Path("/example").absolute()
+    process = {"pid": 7, "cwd": str(root), "command": ["lean", argument]}
+    assert inventory._active_for(root / "repo", [process])
 
 
 def test_new_build_before_move_is_refused(monkeypatch):
@@ -338,8 +446,9 @@ def test_real_approved_synthetic_cache_uses_recoverable_trash(tmp_path, monkeypa
     assert (xdg / "Trash/info/.lake.trashinfo").is_file()
 
 
-@pytest.mark.parametrize("path", ["/", str(Path.home())])
-def test_filesystem_and_home_roots_are_out_of_scope(monkeypatch, path):
+@pytest.mark.parametrize("root", ["filesystem", "home"])
+def test_filesystem_and_home_roots_are_out_of_scope(monkeypatch, root):
+    path = Path.home() if root == "home" else Path(Path.home().anchor)
     moved = mock_cleanup(monkeypatch)
     result = inventory.clean([path], mode="checkouts", apply=True)
     assert not result["targets"][0]["eligible"]
@@ -351,7 +460,8 @@ def test_symlink_escape_is_refused(tmp_path, monkeypatch):
     (checkout / ".git").mkdir(parents=True)
     outside = tmp_path / "outside"
     outside.mkdir()
-    (checkout / ".lake").symlink_to(outside, target_is_directory=True)
+    from tests._links import make_symlink
+    make_symlink(checkout / ".lake", outside, directory=True)
     monkeypatch.setattr(inventory, "processes", lambda: ([], []))
     moved = Mock()
     monkeypatch.setattr(inventory.system_trash, "trash", moved)
@@ -362,21 +472,23 @@ def test_symlink_escape_is_refused(tmp_path, monkeypatch):
 
 
 def test_moving_common_dir_cannot_break_an_unselected_checkout(monkeypatch):
-    moved = mock_cleanup(monkeypatch, facts=lambda p, **k: fact(p, common_dir="/r/a/.git"),
-                         groups=lambda *a, **k: group(worktrees=["/r/a", "/outside"]))
-    result = inventory.clean(["/r/a"], mode="checkouts", apply=True)
+    root = Path("/r/a").absolute()
+    moved = mock_cleanup(monkeypatch, facts=lambda p, **k: fact(p, common_dir=str(root / ".git")),
+                         groups=lambda *a, **k: group(worktrees=[str(root), str(Path("/outside").absolute())]))
+    result = inventory.clean([root], mode="checkouts", apply=True)
     assert "outside the selected target" in " ".join(result["targets"][0]["reasons"])
     moved.assert_not_called()
 
 
 def test_all_selected_worktrees_can_move_with_primary_last(monkeypatch):
+    primary, child = Path("/r/a").absolute(), Path("/r/b").absolute()
     moved = mock_cleanup(monkeypatch, facts=lambda p, **k: fact(
-        p, common_dir="/r/a/.git", linked_worktree=str(p).endswith("/b")),
-        groups=lambda *a, **k: group(worktrees=["/r/a", "/r/b"]))
-    result = inventory.clean(["/r/a", "/r/b"], mode="checkouts", apply=True)
+        p, common_dir=str(primary / ".git"), linked_worktree=Path(p) == child),
+        groups=lambda *a, **k: group(worktrees=[str(primary), str(child)]))
+    result = inventory.clean([primary, child], mode="checkouts", apply=True)
     assert result["applied"]
     assert result["worktree_prunes"] == []
-    assert [call.args[0] for call in moved.call_args_list] == [Path("/r/b"), Path("/r/a")]
+    assert [call.args[0] for call in moved.call_args_list] == [child, primary]
 
 
 @pytest.mark.parametrize("prune", [True, False])
@@ -412,22 +524,24 @@ def test_trash_linked_worktree_prunes_by_default(tmp_path, monkeypatch, capsys, 
 
 
 def test_prune_failure_keeps_successful_trash_receipt(monkeypatch):
+    path = Path("/r/a").absolute()
     moved = mock_cleanup(monkeypatch, facts=lambda p, **k: fact(p, linked_worktree=True))
     monkeypatch.setattr(inventory, "_read_git", Mock(side_effect=ValueError("prune failed")))
-    result = inventory.clean(["/r/a"], mode="checkouts", apply=True)
+    result = inventory.clean([path], mode="checkouts", apply=True)
     assert result["applied"] is True
-    moved.assert_called_once_with(Path("/r/a"))
-    assert result["receipts"] == [{"original_path": "/r/a", "backend": "send2trash.native"}]
+    moved.assert_called_once_with(path)
+    assert result["receipts"] == [{"original_path": str(path), "backend": "send2trash.native"}]
     assert result["worktree_prunes"][0]["pruned"] is False
     assert "worktree prune failed" in result["error"]
 
 
 def test_new_unselected_worktree_registration_refuses_before_move(monkeypatch):
-    moved = mock_cleanup(monkeypatch, facts=lambda p, **k: fact(p, common_dir="/r/a/.git"),
-                         groups=lambda *a, **k: group(worktrees=["/r/a"]))
+    path, outside = Path("/r/a").absolute(), Path("/outside").absolute()
+    moved = mock_cleanup(monkeypatch, facts=lambda p, **k: fact(p, common_dir=str(path / ".git")),
+                         groups=lambda *a, **k: group(worktrees=[str(path)]))
     monkeypatch.setattr(inventory, "_read_git", lambda path, *args:
-                        "worktree /outside\0" if args[0] == "worktree" else "")
-    result = inventory.clean(["/r/a"], mode="checkouts", apply=True)
+                        f"worktree {outside}\0" if args[0] == "worktree" else "")
+    result = inventory.clean([path], mode="checkouts", apply=True)
     assert "outside the selected targets" in result["error"]
     moved.assert_not_called()
 

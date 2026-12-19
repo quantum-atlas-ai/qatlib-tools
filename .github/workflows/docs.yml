@@ -22,16 +22,26 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ fromJSON(github.event.repository.private && vars.QATLIB_TOOLS_TEST_RUNNERS || '["ubuntu-latest"]') }}
+    # Keep runner selection independent of mutable repository variables.
+    runs-on: >-
+      ${{ fromJSON(github.repository == 'quantum-atlas-ai/qatlib-tools-staging'
+      && github.event.repository.private
+      && !github.event.repository.fork
+      && '["self-hosted","Linux","X64","qatlas-tools-staging"]'
+      || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
+        # Let Git abandon a stalled HTTP transfer while checkout can still retry it.
+        timeout-minutes: 5
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1'
+          GIT_HTTP_LOW_SPEED_TIME: '45'
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4
-        if: runner.environment == 'github-hosted'
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           cache-dependency-path: site/package-lock.json
       - uses: actions/configure-pages@v5
         if: ${{ !github.event.repository.private }}

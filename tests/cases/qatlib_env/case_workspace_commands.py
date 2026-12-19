@@ -3,13 +3,17 @@ import tests._bootstrap as _bootstrap  # noqa: F401
 import base64
 from contextlib import nullcontext
 import json
+import io
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from qatlib_env import workspace as ws
+from qatlib_env import offline, workspace as ws
+from qatlib.cli import main as qatlib_main
+from tests._toolchain_fixture import toolchain_env
 
 
 class WorkspaceCommandsTests(unittest.TestCase):
@@ -21,15 +25,17 @@ class WorkspaceCommandsTests(unittest.TestCase):
     def setUp(self):
         # These tests compose commands with a fake project and mocked executor;
         # admission itself is exercised against real Git fixtures in test_budget.
-        admission = patch('qatlib_env.budget.admit', return_value={'reasons': []})
-        admission.start()
-        self.addCleanup(admission.stop)
+        for boundary in (patch('qatlib_env.budget.admit', return_value={'reasons': []}),
+                         patch('qatlib_env.budget.require_local_permission')):
+            boundary.start()
+            self.addCleanup(boundary.stop)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.project = Path(self.temporary.name)
+        self.project = Path(self.temporary.name).resolve()
         (self.project / 'lakefile.toml').write_text('name="consumer"\n[[lean_lib]]\nname="Consumer"\n[[lean_lib]]\nname="ConsumerTests"\nsrcDir="verification"\n')
         (self.project / 'lake-manifest.json').write_text('{"packages": []}')
-        self.env = {'LAKE_CACHE_DIR': str(self.project / 'cache')}
+        self.env = {'LAKE_CACHE_DIR': str(self.project / 'cache'),
+                    **toolchain_env(self.project, self.project / 'elan')}
 
     def test_lake_update_global_options_and_executable_paths(self):
         commands = [
@@ -67,16 +73,16 @@ class WorkspaceCommandsTests(unittest.TestCase):
         original = dict(env)
         with patch.object(ws, 'ensure_pkg_mirror') as mirror, patch.object(ws, 'run') as run, \
              patch.object(ws, 'cache_lock', return_value=nullcontext()):
-            ws.bootstrap(self.project, env)
+            ws.resolve_dependencies(self.project, env)
         self.assertEqual(env, original)
         self.assertEqual([call.args[0] for call in run.call_args_list], [['lake', 'resolve-deps']])
         for call in run.call_args_list:
             child = call.kwargs['env']
-            self.assertEqual(child['GIT_CONFIG_COUNT'], '2')
+            self.assertEqual(child['GIT_CONFIG_COUNT'], '3' if ws.sys.platform == 'win32' else '2')
             self.assertEqual(child['GIT_CONFIG_KEY_1'], 'http.https://mirror.test/.extraheader')
             self.assertEqual(child['GIT_CONFIG_VALUE_1'], 'Authorization: Basic ' + base64.b64encode(b'token:secret').decode())
             self.assertEqual(child['GIT_CONFIG_VALUE_0'], 'preserved')
-        self.assertEqual(mirror.call_args.args[1]['GIT_CONFIG_COUNT'], '2')
+        self.assertEqual(mirror.call_args.args[1]['GIT_CONFIG_COUNT'], '3' if ws.sys.platform == 'win32' else '2')
 
     def test_windows_locked_checkout_does_not_convert_dependency_line_endings(self):
         env = {**self.env, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.longpaths",
@@ -91,10 +97,53 @@ class WorkspaceCommandsTests(unittest.TestCase):
         self.assertEqual(child["GIT_CONFIG_VALUE_1"], "input")
         self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
 
+    def test_offline_git_preserves_only_its_file_transport_settings(self):
+        original = {**os.environ, **self.env, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.https.allow",
+                    "GIT_CONFIG_VALUE_0": "always", "GIT_ALLOW_PROTOCOL": "https",
+                    "GIT_OBJECT_DIRECTORY": str(self.project / "outside")}
+        child = offline.git_environment(original)
+        self.assertNotIn("GIT_OBJECT_DIRECTORY", child)
+        self.assertEqual(child["GIT_ALLOW_PROTOCOL"], "file")
+        self.assertEqual(child["GIT_NO_LAZY_FETCH"], "1")
+        self.assertEqual(child["GIT_TERMINAL_PROMPT"], "0")
+        settings = {child[f"GIT_CONFIG_KEY_{i}"]: child[f"GIT_CONFIG_VALUE_{i}"]
+                    for i in range(int(child["GIT_CONFIG_COUNT"]))}
+        self.assertEqual(settings["protocol.allow"], "never")
+        self.assertEqual(settings["protocol.file.allow"], "always")
+        self.assertNotIn("protocol.https.allow", settings)
+        if ws.sys.platform == "win32":
+            self.assertEqual(settings["core.autocrlf"], "input")
+        result = subprocess.run(["git", "ls-remote", "https://example.test/owner/dependency"],
+                                cwd=self.project, env={**child, "LC_ALL": "C"},
+                                capture_output=True, text=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("transport 'https' not allowed", result.stderr)
+
+    def test_offline_cli_reports_missing_source_as_structured_cache_failure(self):
+        (self.project / "lake-manifest.json").write_text(json.dumps({"packages": [
+            {"name": "Pkg", "type": "git", "url": "https://example.test/owner/dependency", "rev": "a" * 40}
+        ]}), encoding="utf-8")
+        output = io.StringIO()
+        env = {**os.environ, **self.env, "LAKE_CACHE_DIR": "", "LAKE_PKG_URL_MAP": "{}",
+               "QATLIB_PKG_MIRROR": str(self.project / "empty-mirror")}
+        with patch.dict(os.environ, env, clear=True), patch("sys.stdout", output), \
+                patch.object(ws, "ensure_pkg_mirror", side_effect=AssertionError("unexpected online route")):
+            self.assertEqual(qatlib_main(["prepare", "--project", str(self.project), "--offline", "--json"]), 69)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["category"], "cache_admission")
+        self.assertIn("offline dependency Pkg", result["detail"])
+        self.assertFalse((self.project / ".lake/packages").exists())
+
+        (self.project / "qatlib.toml").write_text('schema = 1\nextends = ["repo:Pkg#export.toml"]\n')
+        output = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), patch("sys.stdout", output):
+            self.assertEqual(qatlib_main(["prepare", "--project", str(self.project), "--offline", "--json"]), 69)
+        result = json.loads(output.getvalue())
+        self.assertIn("unavailable at locked revision", result["detail"])
+
     def test_check_module_and_full_library_targets(self):
-        # A legacy test is enabled only by an actual Lake testDriver, not by
-        # a verification directory or the name of a test library.
-        lakefile = self.project / 'lakefile.toml'
+        # Exercise a legacy project with an explicit test driver.
+        lakefile = self.project / "lakefile.toml"
         lakefile.write_text('testDriver="test"\n' + lakefile.read_text())
         with patch.object(ws, 'run') as run:
             ws.check(self.project, self.env, ['Consumer.Topic'])

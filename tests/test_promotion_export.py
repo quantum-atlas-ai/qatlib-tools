@@ -52,7 +52,9 @@ def test_check_export_rejects_invalid_paths(tmp_path, capsys, filename):
     outside = tmp_path / "Outside.lean"
     outside.touch()
     (project / "Note.md").touch()
-    (project / "Redirected.lean").symlink_to(outside)
+    if filename == "Redirected.lean":
+        from tests._links import make_symlink
+        make_symlink(project / "Redirected.lean", outside)
 
     assert main(["--project", str(project), "promotion", "check-export", filename]) == 1
     assert "missing or redirected Lean source" in json.loads(capsys.readouterr().out)["error"]

@@ -2,6 +2,7 @@
 
 import tests._bootstrap as _bootstrap  # noqa: F401
 from tests._git_fixture import snapshot
+from tests._toolchain_fixture import toolchain_env
 import importlib.util
 import json
 import os
@@ -35,7 +36,7 @@ class CacheWorkflowTests(unittest.TestCase):
         root.mkdir(parents=True, exist_ok=True)
         self.temporary = tempfile.TemporaryDirectory(dir=root)
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.project = self.root / "project"
         self.project.mkdir()
         (self.project / "lean-toolchain").write_text(TOOLCHAIN)
@@ -43,7 +44,11 @@ class CacheWorkflowTests(unittest.TestCase):
         (self.project / "lakefile.toml").write_text('name="consumer_lib"\n')
         self.cache = self.root / "cache"
         self.cache.mkdir()
-        self.env = {**HOST_ENV, "HOME": str(self.root), "LAKE_CACHE_DIR": str(self.cache)}
+        installed = toolchain_env(self.project, self.root / "elan")
+        os_env = patch.dict(os.environ, installed)
+        os_env.start()
+        self.addCleanup(os_env.stop)
+        self.env = {**HOST_ENV, **installed, "HOME": str(self.root), "LAKE_CACHE_DIR": str(self.cache)}
 
     def artifact(self, name):
         path = self.cache / "artifacts" / name
@@ -123,6 +128,7 @@ class CacheWorkflowTests(unittest.TestCase):
         self.assertTrue(output.exists())
         self.assertTrue(all(p.exists() for p in artifacts))
 
+    @unittest.skipUnless(hasattr(os, "getuid"), "automatic mirror GC uses POSIX pgrep by UID")
     def test_maintain_mirror_gc_cleans_expired_outputs_from_any_package(self):
         output, artifacts = self.output(scope="secondary_package")
         original_run = lake.supervisor.run
@@ -314,14 +320,14 @@ class CacheWorkflowTests(unittest.TestCase):
     def test_bootstrap_leaves_manifest_untouched_when_lake_fails(self):
         env = dict(self.env)
         lock = self.project / "lake-manifest.json"
+        lock.write_text(json.dumps({"packages": [{"name": "Cold", "type": "git", "rev": "a" * 40}]}))
         original = lock.read_bytes()
         def fail(*args, **kwargs):
-            lock.write_text('{"packages": [{"type": "path", "dir": "local"}]}')
             raise subprocess.CalledProcessError(1, ["lake"])
         with patch.object(lake, "run", side_effect=fail):
-            with self.assertRaises(subprocess.CalledProcessError):
+            with self.assertRaises(lake.admission.CacheError):
                 lake.bootstrap(self.project, env)
-        self.assertNotEqual(lock.read_bytes(), original)
+        self.assertEqual(lock.read_bytes(), original)
 
     def test_bootstrap_uses_shared_root_cache_restoration(self):
         env = dict(self.env)
@@ -331,7 +337,11 @@ class CacheWorkflowTests(unittest.TestCase):
         with patch.object(lake, "run"), \
              patch('qatlib_env.prepare.restore_repository', return_value="missing") as restore:
             lake.bootstrap(self.project, env)
-        restore.assert_called_once_with(self.project, self.project, env)
+        restore.assert_called_once()
+        project, package, child = restore.call_args.args
+        self.assertEqual((project, package), (self.project, self.project))
+        self.assertEqual(child["LAKE_CACHE_DIR"], env["LAKE_CACHE_DIR"])
+        self.assertEqual(child["ELAN_TOOLCHAIN"], TOOLCHAIN)
 
     def test_failed_command_preserves_setup_for_concurrent_leanir(self):
         failure = subprocess.CalledProcessError(1, ["lake", "build", "Probe"])

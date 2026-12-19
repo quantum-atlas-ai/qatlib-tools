@@ -16,7 +16,7 @@ class SourceCheckoutTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         self.origin = self.root / "origin"
         self.origin.mkdir()
@@ -52,7 +52,7 @@ class SourceCheckoutTests(unittest.TestCase):
 
     def git(self, directory, *args):
         result = subprocess.run(["git", *args], cwd=directory, env=self.env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, timeout=60)
         if result.returncode:
             self.fail(f"Git fixture command {args} failed: {result.stderr}")
         return result.stdout
@@ -80,6 +80,18 @@ class SourceCheckoutTests(unittest.TestCase):
         (self.bare / "Qatlib/Basic.lean").write_text("def misleading := 0\n")
         (self.bare / "Qatlib.lean").write_text("import Qatlib.Basic\n")
         self.assertFalse(ci.source_checkout(self.bare, self.locked, self.env))
+
+    def test_modified_bibliography_is_rejected_even_when_head_and_index_match(self):
+        bib = self.package / "docs/references.bib"
+        self.git(self.package, "update-index", "--assume-unchanged", "docs/references.bib")
+        bib.write_text("@article{drift, title={Edited}}\n")
+        self.assertIsNone(ci.bibliography(self.project, self.env))
+        self.assertFalse(ci.source_checkout(self.package, self.locked, self.env))
+
+    def test_extra_lean_sources_are_rejected_even_when_ignored(self):
+        (self.package / ".git/info/exclude").write_text("Qatlib/Extra.lean\n")
+        (self.package / "Qatlib/Extra.lean").write_text("def drift := 0\n")
+        self.assertFalse(ci.source_checkout(self.package, self.locked, self.env))
 
 
 if __name__ == "__main__":

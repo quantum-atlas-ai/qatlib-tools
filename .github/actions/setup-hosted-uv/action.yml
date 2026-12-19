@@ -1,0 +1,17 @@
+name: Set up uv on a GitHub-hosted runner
+description: Load the uv installer after checkout when the calling step runs.
+inputs:
+  enable-cache:
+    description: Enable the uv cache for this job.
+    required: true
+  python-version:
+    description: Python version for the wheel smoke matrix.
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      with:
+        enable-cache: ${{ inputs.enable-cache }}
+        python-version: ${{ inputs.python-version }}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import getpass
 import hashlib
+import os
 import subprocess
 import tempfile
 import unittest
@@ -12,11 +13,12 @@ from qatlib_env.trash import TrashError, trash
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "src/qatlib_env/setup_runner.sh"
+SCRIPT = ROOT / "src/qatlib/env/setup_runner.sh"
 ED25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 ECDSA = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg="
 
 
+@unittest.skipUnless(os.name == "posix", "runner known-host setup checks POSIX permission bits")
 class SetupRunnerKnownHostsTests(unittest.TestCase):
     def setUp(self):
         self.directory = Path(tempfile.mkdtemp(prefix="setup-runner-knownhosts-"))

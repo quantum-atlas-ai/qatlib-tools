@@ -1,0 +1,36 @@
+{
+  "schema": "qatlib.cache-ready/v1",
+  "repository": "example/lean-project",
+  "ref": "refs/heads/main",
+  "baselines": [
+    {
+      "snapshot_id": "sha256:e50c8862560c1c6682bb1f1b79fa22f4dadbec5413b3792de19b9b42a4d6ca3e",
+      "snapshot_sha256": "e50c8862560c1c6682bb1f1b79fa22f4dadbec5413b3792de19b9b42a4d6ca3e",
+      "snapshot": {
+        "schema": "qatlib.cache-snapshot/v1",
+        "repository": "example/lean-project",
+        "ref": "refs/heads/main",
+        "status": "ready",
+        "commit": "1111111111111111111111111111111111111111",
+        "tree": "2222222222222222222222222222222222222222",
+        "lean": "leanprover/lean4:v4.35.0",
+        "lake": "5.0.0",
+        "platform": "linux",
+        "architecture": "x86_64",
+        "lock_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "input_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "gate_policy_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+        "artifact_manifest_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+        "targets": [
+          "Example"
+        ],
+        "shard": "root",
+        "publish_run": "https://example.org/lean-project/runs/20",
+        "gate_runs": [
+          "https://example.org/lean-project/runs/19"
+        ],
+        "published_at": "2026-12-03T00:00:00Z"
+      }
+    }
+  ]
+}

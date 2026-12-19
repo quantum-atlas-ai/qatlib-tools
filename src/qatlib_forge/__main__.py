@@ -1,5 +1,4 @@
-from .cli import main
+"""Compatibility import for qatlib 0.4.x."""
+from qatlib._compat import redirect
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
+redirect(__name__, "qatlib.forge.__main__")

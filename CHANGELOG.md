@@ -1,3 +1,11 @@
+## v0.7.0 (2026-12-19)
+
+- Consolidate CLI operations under the single `qatlib` command and `qatlib` distribution package, while preserving backwards-compatible `qatlib_env`, `qatlib_forge`, `qatlib_lsp`, and `qatlib_search` Python module imports.
+- Add `qatlib retrieve objects` to search precompiled definitions, exact module imports, types, documentation notes, and compiled usage references at the project's pinned Qatlib revision.
+- Add `qatlib cache get-qatlib --project-inputs` to restore signed Qatlib archives matching a Lean project's discovered import closure without source compilation.
+- Add versioned capability search (`qatlib retrieve`), bounded parallel compiler scheduling, offline locked wheelhouse reuse, isolated Mathlib cache preparation, and portable CI routing.
+- Preserve `python -m qatlib_lsp remote-check` and optimize Lean lexical comment/string scanning.
+
 ## v0.6.1 (2026-12-09)
 
 - Reduce repeated Lean source scanning during duplicate declaration checks while preserving declaration and module comparisons.

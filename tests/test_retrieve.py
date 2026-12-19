@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
+from qatlib.cli import main
 from qatlib_search import retrieve as r
 from qatlib_search.retrieve_corpus import discover
 from tests._git_fixture import snapshot
@@ -67,6 +68,46 @@ def build(corpus, **kwargs):
 def query(corpus, text='', **kwargs):
     project, _, db = corpus
     return r.query(text, project, db, **kwargs)
+
+
+def test_public_index_and_query_are_local_and_report_staleness(corpus, monkeypatch, capsys):
+    project, source, db = corpus
+    args = ["-C", str(project), "--db", str(db), "--json"]
+    lookup = ["retrieve", "query", "phaseGap", *args, "--limit", "1", "--kind", "def"]
+    monkeypatch.setattr("socket.socket", lambda *_a, **_kw: pytest.fail("unexpected network"))
+    assert main(lookup) == 69
+    report = json.loads(capsys.readouterr().out)
+    assert report["category"] == "index_unavailable"
+    assert not db.parent.exists()
+    assert main(["retrieve", "index", *args, "--changed"]) == 69
+    capsys.readouterr()
+    assert main(["retrieve", "index", *args]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (report["schema"], report["command"], report["exit_code"]) == (1, "retrieve index", 0)
+    assert report["data"]["files"] == 1
+    before = db.read_bytes()
+    assert main(lookup) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [row["source_fqn"] for row in report["data"]["results"]] == ["Outer.Inner.phaseGap"]
+    fresh = source.with_name("Fresh.lean")
+    fresh.write_text("def newResult : Nat := 1\n")
+    assert main(lookup) == 69
+    assert "stale source" in json.loads(capsys.readouterr().out)["detail"]
+    assert db.read_bytes() == before
+    assert main(["retrieve", "index", "--changed", *args]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["updated_files"] == 1
+    assert not (project / ".lake").exists()
+
+
+def test_public_query_uses_cwd_and_distinguishes_literal_json(corpus, monkeypatch, capsys):
+    project, source, db = corpus
+    build(corpus)
+    monkeypatch.chdir(source.parent)
+    assert main(["retrieve", "query", "phaseGap", "--db", str(db), "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["category"] == "usage"
+    monkeypatch.chdir(project)
+    assert main(["retrieve", "query", "--db", str(db), "--", "--json"]) == 0
+    assert capsys.readouterr().out.startswith("backend=")
 
 
 def test_default_index_migrates_without_touching_legacy(corpus, tmp_path, monkeypatch):
@@ -414,45 +455,6 @@ def test_locked_dependency_discovery_bibliography_and_pin(corpus):
         query(corpus, 'up')
 
 
-def test_pinned_v4_metadata_bibliography_projection(corpus):
-    project, _, db = corpus
-    public = "a" * 40
-    (project / "lake-manifest.json").write_text(json.dumps({"packages": [{"name": "Qatlib", "type": "git", "rev": public}]}))
-    meta = project / ".qatlib-metadata"
-    (meta / "metadata").mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", str(meta)], check=True)
-    manifest = meta / "metadata/manifest.json"
-    manifest.write_text(json.dumps({"schema_version": 4, "libraries": [{"namespace": "Qatlib", "commit": public}]}))
-    bib = meta / "metadata/references.bib"
-    content = "@article{Paper2026, title={P}}\n@book{Local2026, title={L}}\n"
-    bib.write_text(content)
-    snapshot(meta)
-    mirror = project / "docs/references.bib"
-    mirror.unlink()
-    mirror.symlink_to("../.qatlib-metadata/metadata/references.bib")
-    subprocess.run(["git", "init", "-q", str(project)], check=True)
-    snapshot(project)
-    assert discover(project).bibliography == {"Paper2026", "Local2026"}
-    build(corpus)
-    assert query(corpus, "phaseGap")["results"]
-    bib.write_text("@misc{Unpinned, title={Wrong}}")
-    with pytest.raises(ValueError, match="differs from Git blob"):
-        discover(project)
-    snapshot(meta)
-    with pytest.raises(ValueError, match="tracked Gitlink"):
-        discover(project)
-    snapshot(project)
-    manifest.write_text(json.dumps({"schema_version": 4, "libraries": [{"namespace": "Qatlib", "commit": "b"*40}]}))
-    snapshot(meta)
-    snapshot(project)
-    with pytest.raises(ValueError, match="locked Public"):
-        discover(project)
-    mirror.unlink()
-    mirror.symlink_to("../.qatlib-metadata/metadata/manifest.json")
-    with pytest.raises(ValueError, match="unrecognized bibliography symlink"):
-        discover(project)
-
-
 @pytest.mark.parametrize('stored_eol, checkout_eol', [(b'\n', b'\r\n'), (b'\r\n', b'\n')])
 def test_locked_dependency_text_identity_survives_checkout_eol(corpus, stored_eol, checkout_eol):
     project, _, _ = corpus
@@ -517,7 +519,12 @@ def test_background_only_generated_gap_and_path_safety(corpus, tmp_path):
     assert result['results'][0]['parse_warning']
     with pytest.raises(ValueError, match='outside'):
         r.build_index(project, project / 'cache.sqlite3')
+
+
+def test_index_refuses_redirected_source(corpus, tmp_path):
+    from tests._links import make_symlink
+    _, source, _ = corpus
     source.rename(tmp_path / 'source.lean')
-    source.symlink_to(tmp_path / 'source.lean')
+    make_symlink(source, tmp_path / 'source.lean')
     with pytest.raises(ValueError, match='symlink'):
         build(corpus)

@@ -2,7 +2,8 @@
 import os
 from pathlib import Path
 import subprocess
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 
 def snapshot(root, env=None):
@@ -17,7 +18,7 @@ def snapshot(root, env=None):
     env.update(GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@localhost',
                GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@localhost')
     def git(*args):
-        return subprocess.check_output(['git', '-C', str(root), *args], env=env, stderr=subprocess.PIPE).decode().strip()
+        return subprocess.check_output(['git', '-C', str(root), *args], env=env, stderr=subprocess.PIPE, timeout=60).decode().strip()
     # Fixtures have independent temporary repositories. Run the same
     # global/repository hooks as normal work instead of creating Git objects.
     git('add', '--all')
@@ -26,5 +27,5 @@ def snapshot(root, env=None):
 
 
 def refresh_bare(url, source, env):
-    bare = unquote(urlsplit(url).path)
-    subprocess.run(['git', '--git-dir=' + bare, 'fetch', '-q', str(source), 'main:main'], env=env, check=True)
+    bare = url2pathname(urlsplit(url).path)
+    subprocess.run(['git', '--git-dir=' + bare, 'fetch', '-q', str(source), 'main:main'], env=env, check=True, timeout=60)

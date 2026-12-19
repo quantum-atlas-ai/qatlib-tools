@@ -10,9 +10,9 @@ Migration starts from the modules slated for publication and recursively collect
 
 When a project adapter is available, you can call the Python interface `qatlib_search.promotion_closure.candidate_closure` to help assemble the migration closure: the caller first verifies the dependency lock, then passes the candidate modules, source library root, and applicable import rules. This interface parses source code strictly in read-only mode. Under normal conditions, it returns a dependency-first list of whole files along with each file's import relationships; if any error is detected, it returns only the diagnostics and the import relationships read so far, leaving the migration list empty.
 
-When synchronizing bibliographic references, first run `qatlib-env promotion merge-bibliography --increment /path/to/increment/references.bib` from the root of the staging repository as a merge precheck. When `--write` is passed, the tool preserves the existing bytes of the target `docs/references.bib` verbatim and appends only the raw text of entries not yet included; if it encounters a conflicting entry where the same citation key maps to different content, it blocks the write. Meanwhile, the incremental repository continues to validate references jointly against the locked public bibliography and its own incremental file; see [Incremental Bibliography](lean-docs.md#bibliography) for the detailed mechanism.
+When synchronizing bibliographic references, invoke the Python helper module `qatlib_env.promotion` (or integrate it into your repository's promotion script) to precheck target `docs/references.bib` against the incremental file in read-only mode: merging preserves existing bytes verbatim and appends only unrecorded raw entries, blocking the write on same-key content conflicts. Meanwhile, the incremental repository continues to validate references jointly against the locked public bibliography and its own incremental file; see [Incremental Bibliography](lean-docs.md#bibliography) for details.
 
-Beyond running the project's static checks and build, staging validation must verify the actually exposed interfaces from the perspective of an external ordinary `module`. For example, you can import and exercise the candidate module in `verification/Consumer.lean`:
+Beyond running the project's static checks and build, staging validation must verify the actually exposed interfaces from the perspective of an external ordinary `module`. For example, import and exercise the candidate module in `verification/Consumer.lean`:
 
 ```lean
 module
@@ -22,10 +22,11 @@ import MyLib.Facts
 ```
 
 ```bash
-qatlib-env promotion smoke --probe verification/Consumer.lean
+qatlib prepare --json
+qatlib check verification/Consumer.lean --no-prepare --json
 ```
 
-A consumer probe should cover realistic call patterns with minimal imports: restate key theorem signatures with `example`, invoke functions promised to be computable from an ordinary `def`, and verify definitions promised to unfold using `rfl` or restricted `simp`. Using plain `import` ensures that the probe strictly respects the visibility boundaries downstream consumers actually face (see [Module Visibility](build.md#modules)). At runtime, `smoke` checks the target Lean file against existing dependency artifacts, records the current `HEAD`, toolchain, and diagnostics, and classifies the result as `PASS`, `REGRESSION`, or `NOT-RUN`. When intentional interface renames are involved, pass a migration map via `--migration-map migration.toml`, recording `old`, `new`, and `reason` in `[[rename]]` table entries.
+A consumer probe should cover realistic call patterns with minimal imports: restate key theorem signatures with `example`, invoke functions promised to be computable from an ordinary `def`, and verify definitions promised to unfold using `rfl` or restricted `simp`. Using plain `import` ensures that the probe strictly respects the visibility boundaries downstream consumers actually face (see [Module Visibility](build.md#modules)). At runtime, `qatlib check` validates the target Lean file under managed resource isolation using already-prepared dependency artifacts. When intentional interface renames are involved, record an explicit migration table (`old`, `new`, `reason`) in the promotion notes.
 
 <a id="check-export"></a>
 
@@ -34,14 +35,27 @@ A consumer probe should cover realistic call patterns with minimal imports: rest
 When refactoring and renaming, the source repository may—per project conventions—retain legacy aliases or test-forwarding files for one release cycle to leave migration headroom for work in progress. Such transitional items must be explicitly marked with a standalone line comment `-- promotion: dev-only`, and their old names, new names, and paths must be recorded in the current batch's migration list. When exporting to the receiving repository, strip all marked temporary aliases and forwarding files and update consumers to use the new interfaces; `@[deprecated]` declarations maintained by the public library under its own compatibility policy may remain as usual.
 
 ```bash
-qatlib-env promotion check-export MyLib/Facts.lean verification/Consumer.lean
+rg -n '^[[:space:]]*--[[:space:]]*promotion:[[:space:]]*dev-only\b' MyLib/Facts.lean verification/Consumer.lean
 ```
 
-When running this check, explicitly pass every target Lean file exported in the current batch to the command, including new files not yet tracked by Git. The tool scans genuine Lean line comments strictly in read-only mode, automatically ignoring example text inside block comments and string literals; as soon as a residual marker is detected, it prints the corresponding file, line number, and error message and exits with a nonzero code. After the scan passes, cross-check the old names and paths against the migration list to confirm that no transitional items were left unmarked, and finally run the ordinary-module consumer probe.
+Cover every target Lean file exported in the current batch, including new files not yet tracked by Git. When strict skipping of block comments and string literals is needed, call the built-in read-only Python checker `qatlib_env.promotion.check_export`. After the scan passes, cross-check the old names and paths against the migration list to confirm that no transitional items were left unmarked, then run the ordinary-module consumer probe.
 
-## Rehearsing the Downstream Switch Ahead of Release
+## Rehearsing the Downstream Switch Ahead of Release (`qatlib check --simulation`)
 
-Once the library stages its changes, projects that depend on it can try the candidate version in a draft PR. Check import paths, qualified names, compatibility probes, and duplicate declarations, and record the candidate commit and test results in the PR. Merge the interface switch and remove superseded source files once the release and its precompiled artifacts are available.
+Once upstream changes are staged as a candidate commit or reviewed overlay closure, rehearse the downstream switch in private sandboxes without touching real repositories or publishing prematurely:
+
+```bash
+# Zero-write preview of plan digest and planned workspace paths
+qatlib check --simulation plan.json --dry-run --json
+
+# Execute the rehearsal using Lake 4.35 native --packages overrides
+qatlib check --simulation plan.json --json
+```
+
+- **Scenario A (`mode: "candidate"`)**: tests an existing upstream candidate commit or verified snapshot;
+- **Scenario B (`mode: "overlay"`)**: overlays a reviewed closure and optional patch onto a locked upstream base to build a private candidate.
+
+Both modes freeze the downstream checkout, apply optional downstream patches, isolate retired files, verify that downstream probes actually load `.olean` files from the candidate provider, and run conflict and axiom audits (emitting `qatlib.promotion-simulation/v1`). **Source promotion and cache publication remain decoupled**: merge the real downstream switch and remove superseded files only after the official upstream release lands and its artifacts are published via `qatlib cache publish --expect-head <40-char SHA>`.
 
 ## Phase 2: Updating Dependency Locks to the Official Release and Retiring Old Copies
 
@@ -49,43 +63,39 @@ Before the formal switch, confirm that the official upstream release, its full c
 
 ### Upgrade a dependency that is already checked out
 
-The working directory is a downstream worktree where this direct Git dependency is already checked out.
+The working directory is a downstream worktree where this direct Git dependency is already checked out. Update the target dependency with native Lake and verify the manifest diff and checked-out revision:
 
 ```bash
-qatlib-env promotion bump-lock --package MyLib
-qatlib-env promotion verify-lock --package MyLib
+lake update MyLib
+git diff lake-manifest.json
+git -C .lake/packages/MyLib rev-parse HEAD
 ```
 
-`bump-lock` updates the existing direct Git dependency and checks the updated local checkout. The following `verify-lock` reads that locked local source and confirms that the full Git SHA in the manifest matches the checkout. Read the `lake-manifest.json` diff and confirm the change is the package you expected.
+Confirm that `lake-manifest.json` changed only for the expected package and that `.lake/packages/MyLib`'s `HEAD` matches the 40-character Git SHA recorded in the manifest.
 
-### Verify the lock in a separate clean worktree
+### Verify the lock and scan conflicts in a separate clean worktree
 
-The working directory is a clean checkout whose dependencies are not prepared yet. `verify-lock` reads the locked local dependency sources, so prepare from the lock first, then verify.
+The working directory is a clean checkout whose dependencies are not prepared yet. Prepare dependencies and shared caches from the lock first, confirm state with `qatlib doctor`, and scan cross-library conflicts with `qatlib check --against`:
 
 ```bash
-qatlib-env prepare
-qatlib-env promotion verify-lock --package MyLib
+qatlib prepare --json
+qatlib doctor --json
 ```
 
-`prepare` prepares dependency sources and the configured caches from the lock. After verification succeeds, the locked commit SHA, the cache preparation, and the later build refer to the same version.
+`qatlib prepare` materializes locked dependency sources and configured caches from `lake-manifest.json` and `qatlib.toml`, and `qatlib doctor` verifies the toolchain, dependency state, and prepare receipt. Once verified, the locked commit SHA, cache preparation, and subsequent builds refer to the exact same version.
 
-Within the same downstream PR, switch `import` and `open` statements, fully qualified names, tests, and project metadata over to the upstream public interfaces, while retiring local legacy sources, temporary aliases, and empty shell modules. After confirming that all local bibliography keys slated for deletion are already included in full upstream, check reverse references in unmodified files. Finally, run the following checks against the updated dependency lock:
+Within the same downstream PR, switch `import` and `open` statements, fully qualified names, tests, and project metadata over to the upstream public interfaces, while retiring local legacy sources, temporary aliases, and empty shell modules. After confirming that all local bibliography keys slated for deletion are already included in full upstream, check reverse references in unmodified files. Finally, run conflict checks and the project gate against the updated lock:
 
 ```bash
-qatlib-env promotion check-retired --package MyLib
-qatlib-env conflicts --package MyLib
+qatlib check --against MyLib --json
+qatlib check --full --no-prepare --json
 ```
 
 | Check | What It Verifies |
 | --- | --- |
-| `verify-lock` | The full Git SHA locked in the manifest matches the actual checkout of that dependency |
-| `prepare` | Prepares dependency sources and configured caches according to the lockfile |
-| `check-retired` | Matches by library root to find residual local modules at identical paths and duplicate explicit public declarations |
-| `conflicts` | Scans for conflicts across cross-library modules, explicit public declarations, and global syntax; legitimate overloads require separate review |
-| Project static checks, build, and consumer probes | Verifies directory layout, references, metadata, and interface usability per each repository's standards; can be integrated into project workflows via `qatlib-env ci lint` and `qatlib-env ci build` |
+| `qatlib prepare` | Prepares locked dependency sources and precompiled caches according to `lake-manifest.json` and `qatlib.toml` inheritance |
+| `qatlib doctor --json` | Verifies the locked toolchain, host isolation capability, shared pool state, and current worktree prepare receipt |
+| `qatlib check --against MyLib` | Scans local sources against locked dependency `MyLib` for residual same-path modules, duplicate explicit public declarations, and global syntax conflicts |
+| `qatlib check --full` / consumer probes | Runs project static checks, test drivers, builds, and ordinary-`module` consumer probes |
 
 Only by switching the dependency lock, interface call sites, retired local copies, and bibliography changes together in a single validated PR can the downstream main branch continuously provide complete, usable interfaces. All commands above are independent preparation and verification steps; fix any failures before merging.
-
-## Exact cutover and renamed retirement
-
-Use `qatlib-env promotion bump-lock --package Qatlib --expected-rev <actual-40-char-SHA>` to verify the target and reject unrelated lock drift; a failure restores the manifest. Use `promotion check-retired --migration-map <toml>` to verify an old mapped declaration is gone and its new target exists. Same-path modules with different contents are conflicts too.
