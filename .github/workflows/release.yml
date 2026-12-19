@@ -120,10 +120,31 @@ jobs:
           fi
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" |
             jq -e --arg object "$TAG_OBJECT" '.object.type == "tag" and .object.sha == $object'
-          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --target "$SOURCE_SHA" --title "$RELEASE_TAG" --notes-file release-dist/release-notes.md \
-            release-dist/packages/*.whl release-dist/packages/*.tar.gz \
-            release-dist/SHA256SUMS.txt release-dist/provenance.json
+          if existing=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json tagName,targetCommitish,isDraft,assets 2>/dev/null); then
+            wheel="qatlib-$VERSION-py3-none-any.whl"
+            sdist="qatlib-$VERSION.tar.gz"
+            wheel_sha=$(sha256sum "release-dist/packages/$wheel" | cut -d ' ' -f 1)
+            sdist_sha=$(sha256sum "release-dist/packages/$sdist" | cut -d ' ' -f 1)
+            sums_sha=$(sha256sum release-dist/SHA256SUMS.txt | cut -d ' ' -f 1)
+            jq -e \
+              --arg tag "$RELEASE_TAG" \
+              --arg sha "$SOURCE_SHA" \
+              --arg wheel "$wheel" --arg wheel_sha "sha256:$wheel_sha" \
+              --arg sdist "$sdist" --arg sdist_sha "sha256:$sdist_sha" \
+              --arg sums_sha "sha256:$sums_sha" \
+              '.tagName == $tag and .isDraft == false and .targetCommitish == $sha and
+               ([.assets[] | select(.name == $wheel and .digest == $wheel_sha)] | length == 1) and
+               ([.assets[] | select(.name == $sdist and .digest == $sdist_sha)] | length == 1) and
+               ([.assets[] | select(.name == "SHA256SUMS.txt" and .digest == $sums_sha)] | length == 1)' \
+              <<<"$existing" >/dev/null
+            echo "Verified existing GitHub Release $RELEASE_TAG with matching commit and SHA-256 asset digests; skipping creation."
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --target "$SOURCE_SHA" --title "$RELEASE_TAG" --notes-file release-dist/release-notes.md \
+              release-dist/packages/*.whl release-dist/packages/*.tar.gz \
+              release-dist/SHA256SUMS.txt release-dist/provenance.json
+          fi
 
   publish:
     needs: [build, github-release]

@@ -84,7 +84,9 @@ def test_publish_workflow_permissions_and_artifact_contract(workflow_name, input
         assert steps[-2]["env"]["GH_TOKEN"] == "${{ github.token }}"
         assert 'gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG"' in steps[-2]["run"]
         assert '.object.sha == $object' in checks and '.object.sha == $object' in steps[-2]["run"]
-        assert "--verify-tag" in jobs["github-release"]["steps"][-1]["run"]
+        gh_release_run = jobs["github-release"]["steps"][-1]["run"]
+        assert "--verify-tag" in gh_release_run
+        assert "gh release view" in gh_release_run and ".digest == $wheel_sha" in gh_release_run and ".digest == $sdist_sha" in gh_release_run
         publishers.append(jobs["github-release"])
     else:
         assert publish["needs"] == "build"
