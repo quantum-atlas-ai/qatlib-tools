@@ -20,14 +20,7 @@ env:
 
 jobs:
   test:
-    # Keep runner selection independent of mutable repository variables.
-    runs-on: >-
-      ${{ fromJSON(github.repository == 'quantum-atlas-ai/qatlib-tools-staging'
-      && github.event.repository.private
-      && !github.event.repository.fork
-      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && '["self-hosted","Linux","X64","qatlas-tools-staging"]'
-      || '["ubuntu-latest"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
       version: ${{ steps.wheel.outputs.version }}
@@ -79,15 +72,7 @@ jobs:
   wheel-smoke:
     name: Wheel smoke (${{ matrix.runner }}, Python ${{ matrix.runner == 'ubuntu-latest' && '3.11' || '3.12' }})
     needs: test
-    # Keep runner selection independent of mutable repository variables.
-    runs-on: >-
-      ${{ fromJSON(matrix.runner == 'ubuntu-latest'
-      && github.repository == 'quantum-atlas-ai/qatlib-tools-staging'
-      && github.event.repository.private
-      && !github.event.repository.fork
-      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && '["self-hosted","Linux","X64","qatlas-tools-staging"]'
-      || format('["{0}"]', matrix.runner)) }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     strategy:
       fail-fast: false

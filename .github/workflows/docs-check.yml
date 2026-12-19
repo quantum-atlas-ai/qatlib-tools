@@ -15,14 +15,7 @@ permissions:
 jobs:
   build:
     name: VitePress (clean URLs ${{ matrix.clean-urls }})
-    # Keep runner selection independent of mutable repository variables.
-    runs-on: >-
-      ${{ fromJSON(github.repository == 'quantum-atlas-ai/qatlib-tools-staging'
-      && github.event.repository.private
-      && !github.event.repository.fork
-      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && '["self-hosted","Linux","X64","qatlas-tools-staging"]'
-      || '["ubuntu-latest"]') }}
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         clean-urls: ['true', 'false']

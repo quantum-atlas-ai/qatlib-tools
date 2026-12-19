@@ -22,26 +22,13 @@ def workflow(name):
     )
 
 
-def test_routes_are_static_private_and_role_scoped_without_changing_the_matrix():
-    # Exact guards: evaluate only literal arrays, never a repository variable.
-    staging = (
-        "github.repository == 'quantum-atlas-ai/qatlib-tools-staging' && "
-        "github.event.repository.private && !github.event.repository.fork"
-    )
-    same_repo = (
-        " && (github.event_name != 'pull_request' || "
-        "github.event.pull_request.head.repo.full_name == github.repository)"
-    )
-    role = json.dumps(ROLE, separators=(",", ":"))
+def test_routes_use_github_hosted_runners_without_changing_the_matrix():
     for name, job in (("ci", "test"), ("ci", "wheel-smoke"), ("docs-check", "build"), ("docs", "build")):
         config = workflow(name)
         runner = config["jobs"][job]["runs-on"]
-        guard = staging + (same_repo if name != "docs" else "")
-        hosted = """'["ubuntu-latest"]'"""
-        if job == "wheel-smoke":
-            guard = "matrix.runner == 'ubuntu-latest' && " + guard
-            hosted = """format('["{0}"]', matrix.runner)"""
-        assert runner == "$" + "{{ fromJSON(" + guard + " && '" + role + "' || " + hosted + ") }}"
+        expected = "${{ matrix.runner }}" if job == "wheel-smoke" else "ubuntu-latest"
+        assert runner == expected
+        assert "self-hosted" not in runner
         assert "vars." not in runner
         if name != "docs":
             assert config["permissions"] == {"contents": "read"}

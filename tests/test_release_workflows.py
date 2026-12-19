@@ -65,7 +65,10 @@ def test_publish_workflow_permissions_and_artifact_contract(workflow_name, input
     publish = jobs["publish"]
     assert publish["runs-on"] == "ubuntu-latest"
     assert publish["environment"]["name"] == environment
-    assert publish["permissions"] == {"id-token": "write"}
+    expected_publish_perms = (
+        {"contents": "read", "id-token": "write"} if workflow_name == "release" else {"id-token": "write"}
+    )
+    assert publish["permissions"] == expected_publish_perms
     steps = publish["steps"]
     assert not any("checkout" in step.get("uses", "") for step in steps)
     assert re.fullmatch(r"pypa/gh-action-pypi-publish@[0-9a-f]{40}", steps[-1]["uses"])
@@ -78,6 +81,8 @@ def test_publish_workflow_permissions_and_artifact_contract(workflow_name, input
         assert jobs["github-release"]["permissions"] == {"contents": "write"}
         assert 'test "$(git cat-file -t "$tag_ref")" = tag' in checks
         assert '"$tag_ref^{commit}"' in checks
+        assert steps[-2]["env"]["GH_TOKEN"] == "${{ github.token }}"
+        assert 'gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG"' in steps[-2]["run"]
         assert '.object.sha == $object' in checks and '.object.sha == $object' in steps[-2]["run"]
         assert "--verify-tag" in jobs["github-release"]["steps"][-1]["run"]
         publishers.append(jobs["github-release"])
